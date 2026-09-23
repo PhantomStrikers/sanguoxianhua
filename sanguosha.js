@@ -260,7 +260,7 @@ async function updateViewTaskProgress(apiXhInstance, account, postId) {
 
 // ========= 任务分析与执行 =========
 function analyzeTasks(tasks = []) {
-  const result = { daily: [], byId: {}, completed: 0, total: tasks.length };
+  const result = { daily: [], all: [], byId: {}, completed: 0, total: tasks.length };
   tasks.forEach(t => {
     const taskInfo = {
       id: t.taskId,
@@ -271,9 +271,11 @@ function analyzeTasks(tasks = []) {
       status: t.progressStatus ?? CONFIG.TASK_STATUS.NOT_STARTED,
       rewards: t.rewardInfos || [],
       taskProgressId: t.taskProgressId,
-      canClaim: (t.progressStatus === CONFIG.TASK_STATUS.COMPLETED) && Boolean(t.taskProgressId)
+      canClaim: (t.progressStatus === CONFIG.TASK_STATUS.COMPLETED) && Boolean(t.taskProgressId),
+      raw: t // 保留原始数据，字段改名时方便对比排查
     };
     result.byId[taskInfo.id] = taskInfo;
+    result.all.push(taskInfo);
     if (taskInfo.type === 1) result.daily.push(taskInfo);
     if ((t.progressStatus ?? -1) >= CONFIG.TASK_STATUS.COMPLETED) result.completed++;
   });
@@ -370,27 +372,63 @@ async function executeShareTask(apiXhInstance, account, taskInfo) {
   return results;
 }
 
+// ========= 领取奖励 =========
+// 领奖调用维持原样（/task/sgxh-task/getReward + { taskProgressId }），不做接口或参数猜测，
+// 但把每次请求和服务端的完整响应打出来：之前这些结果只 push 进数组、从未输出，
+// 才会出现"任务已完成却显示领取 0 个、日志里又看不到任何报错"的情况。
 async function claimAllRewards(apiXhInstance, account, tasks = []) {
-  const results = [];
-  let claimed = 0;
-  for (const t of tasks) {
-    if (!t || !t.canClaim || !t.taskProgressId) continue;
-    try {
-      const res = await requestWithRetry(apiXhInstance, 'post', '/task/sgxh-task/getReward', { taskProgressId: t.taskProgressId });
-      if (res.data?.code === 1000) { results.push(`✅ 任务 ${t.id} 奖励领取成功`); claimed++; }
-      else if (res.data?.code === 4003) results.push(`ℹ️ 任务 ${t.id} 奖励已领取`);
-      else results.push(`❌ 任务 ${t.id} 奖励领取失败: ${res.data?.message || JSON.stringify(res.data)}`);
-    } catch (err) {
-      results.push(`❌ 任务 ${t.id} 奖励领取异常: ${err.message}`);
+  const stats = { results: [], claimed: 0, already: 0, failed: 0 };
+
+  const claimable = tasks.filter(t => t && t.canClaim && t.taskProgressId);
+  const completedNoId = tasks.filter(t => t && t.status === CONFIG.TASK_STATUS.COMPLETED && !t.taskProgressId);
+
+  if (!claimable.length) {
+    log('info', '没有待领取的奖励', account.name);
+    // 任务已完成却拿不到 taskProgressId，说明响应字段可能改名了
+    if (completedNoId.length) {
+      log('warning', `有 ${completedNoId.length} 个任务已完成却缺少 taskProgressId，原始数据: ${JSON.stringify(completedNoId.map(t => t.raw))}`, account.name);
     }
-    await sleep(CONFIG.REQUEST_INTERVAL);
+    return stats;
   }
-  return { results, claimed };
+
+  log('info', `发现 ${claimable.length} 个可领取任务: ${claimable.map(t => `[${t.id}]${t.desc || ''}`).join('、')}`, account.name);
+
+  for (let i = 0; i < claimable.length; i++) {
+    const t = claimable[i];
+    const payload = { taskProgressId: t.taskProgressId };
+    const label = `任务 [${t.id}] ${t.desc || ''}`;
+    try {
+      // 快速失败：默认的指数退避重试会把服务端真正的报错盖成最后一次超时
+      const res = await requestWithRetry(apiXhInstance, 'post', '/task/sgxh-task/getReward', payload, { retries: 0 });
+      const code = res.data?.code;
+      log('info', `领奖请求 ${label} payload=${JSON.stringify(payload)} → ${JSON.stringify(res.data)}`, account.name);
+      if (code === 1000 || code === 0) {
+        stats.results.push(`✅ ${label} 奖励领取成功`);
+        stats.claimed++;
+        log('success', `${label} 奖励领取成功`, account.name);
+      } else if (code === 4003) {
+        stats.results.push(`ℹ️ ${label} 奖励已领取`);
+        stats.already++;
+        log('info', `${label} 奖励已领取`, account.name);
+      } else {
+        const msg = res.data?.message || JSON.stringify(res.data);
+        stats.results.push(`❌ ${label} 领取失败: ${msg}`);
+        stats.failed++;
+        log('error', `${label} 领取失败: ${msg}`, account.name);
+      }
+    } catch (err) {
+      stats.results.push(`❌ ${label} 领取异常: ${err.message}`);
+      stats.failed++;
+      log('error', `${label} 领取异常: ${err.message}`, account.name);
+    }
+    if (i < claimable.length - 1) await sleep(CONFIG.REQUEST_INTERVAL);
+  }
+  return stats;
 }
 
 // ========= 单账号处理主流程 =========
 async function processAccount(account) {
-  const result = { name: account.name, signIn: { success: false, reward: 0 }, userInfo: null, tasks: { total: 0, completed: 0 }, dailyResults: [], rewards: { claimed: 0 } };
+  const result = { name: account.name, signIn: { success: false, reward: 0 }, userInfo: null, tasks: { total: 0, completed: 0 }, dailyResults: [], rewards: { results: [], claimed: 0, already: 0, failed: 0 } };
   log('info', `\n======= 处理账号: ${account.name} =======`, account.name);
   try {
     const { apiXh, forum } = createRequestInstance(account);
@@ -425,12 +463,38 @@ async function processAccount(account) {
       result.dailyResults.push(...await executeShareTask(apiXh, account, shareTask));
     }
 
-    // 领奖
-    await sleep(1000);
-    const updated = analyzeTasks(await getTaskList(apiXh, account));
-    const rewardResults = await claimAllRewards(apiXh, account, updated.daily);
-    result.rewards.claimed = rewardResults.claimed;
-    log('success', `处理完成，签到${result.signIn.success ? '成功' : '失败'}, 领取 ${rewardResults.claimed} 个奖励`, account.name);
+    // 领奖：任务进度落库可能有延迟，第一轮没发现可领取任务时等一会儿再查
+    const MAX_CLAIM_ROUNDS = 3;
+    for (let round = 1; round <= MAX_CLAIM_ROUNDS; round++) {
+      await sleep(round === 1 ? 1000 : 3000);
+      const updated = analyzeTasks(await getTaskList(apiXh, account));
+      log('info', `任务完成情况: ${updated.completed}/${updated.total}`, account.name);
+      // 第一轮把任务全貌打出来（含 taskType / progressStatus / taskProgressId），
+      // 排查"任务已完成却没被领取"时这些字段是关键
+      if (round === 1) {
+        log('info', `任务详情: ${updated.all.map(t => `[${t.id}]${t.desc || ''} type=${t.type} ${t.progress}/${t.target} status=${t.status} pid=${t.taskProgressId ?? 'null'}`).join(' | ')}`, account.name);
+      }
+
+      // 任务可能不全在 type === 1 里，这里对所有已完成的都能领
+      const claim = await claimAllRewards(apiXh, account, updated.all);
+      // 跨轮次累加：重试轮次里前面已领到的奖励不能被覆盖掉
+      result.rewards.claimed += claim.claimed;
+      result.rewards.already += claim.already;
+      result.rewards.results.push(...claim.results);
+      result.rewards.failed = claim.failed; // 失败数以最后一轮为准（之前的已重试过）
+
+      if (claim.claimed || claim.already || claim.failed) break; // 已有明确结果（成功/已领取/被拒）
+
+      if (round < MAX_CLAIM_ROUNDS) {
+        log('info', claim.failed
+          ? `有 ${claim.failed} 个任务领取失败，稍后重试（${round}/${MAX_CLAIM_ROUNDS}）`
+          : `暂未发现可领取任务，等待服务端同步后重试（${round}/${MAX_CLAIM_ROUNDS}）`, account.name);
+      }
+    }
+
+    log('success', `处理完成，签到${result.signIn.success ? '成功' : '失败'}, 领取 ${result.rewards.claimed} 个奖励` +
+      (result.rewards.already ? `（${result.rewards.already} 个此前已领取）` : '') +
+      (result.rewards.failed ? `，${result.rewards.failed} 个失败` : ''), account.name);
   } catch (err) {
     log('error', `处理失败: ${err.message}`, account.name);
   }
@@ -445,7 +509,10 @@ function generateSummary(results) {
     summary += `👤 账号 ${i + 1}: ${r.name}\n`;
     summary += `  签到: ${r.signIn.success ? `✅ 成功 (+${r.signIn.reward}豆)` : `❌ 失败`}\n`;
     summary += `  任务完成: ${r.tasks.completed}/${r.tasks.total}\n`;
-    summary += `  领取奖励: ${r.rewards.claimed} 个\n`;
+    summary += `  领取奖励: ${r.rewards.claimed} 个` +
+      (r.rewards.already ? `（${r.rewards.already} 个此前已领取）` : '') +
+      (r.rewards.failed ? `（${r.rewards.failed} 个失败）` : '') + `\n`;
+    (r.rewards.results || []).filter(x => !x.startsWith('✅')).forEach(line => { summary += `    ${line}\n`; });
     const successCount = (r.dailyResults || []).filter(x => x.includes('✅')).length;
     summary += `  每日任务成功: ${successCount} 次\n\n`;
     if (r.signIn.success) totalSignSuccess++;
