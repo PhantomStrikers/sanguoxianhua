@@ -19,6 +19,7 @@
  *   SGS_COMMENT_TEXT=666  评论内容
  *   SGS_COMMENT_FORCE=1   忽略"今天已评论"的记录，强制再发一次
  *   SGS_COIN=0            关闭「赚社区币-每日赚币」领取（默认开启，放在流程最后一步）
+ *   SGS_HEAT=0            关闭「签到福利-热力奖励」领取（默认开启）
  */
 
 const axios = require('axios');
@@ -103,6 +104,15 @@ const CONFIG = {
     CLAZZ: 1,                                   // 1=每日赚币
     STATUS_CLAIMABLE: 1,
     STATUS_CLAIMED: 2
+  },
+
+  // ===== 签到福利 · 热力奖励（热力横幅）=====
+  HEAT: {
+    ENABLED: (process.env.SGS_HEAT ?? '1') !== '0',
+    PROGRESS_PATH: '/task/heatValue/progress',
+    CLAIM_PATH: '/task/heatValue/rewardReceive',  // POST { id }
+    MAX_CLAIMS: 50,                                // 单次最多领多少个，防止异常数据刷屏
+    REWARD_TYPE_COIN: 1                            // 1=咸豆 2=游戏内道具（需要绑定游戏角色）
   },
 
   REQUEST_TIMEOUT: 20000,
@@ -250,8 +260,10 @@ async function doSignIn(forumInstance, account) {
     const res = await requestWithRetry(forumInstance, 'post', '/api/user/signIn', {});
     if (res.data && res.data.code === 0) {
       const reward = res.data.data?.num || 0;
-      log('success', `签到成功，获得 ${reward} 豆子`, account.name);
-      return { success: true, reward };
+      // 今天已经签过时接口仍返回成功，但奖励是 0，这里单独说明，避免看起来像"签到失败"
+      if (reward > 0) log('success', `签到成功，获得 ${reward} 豆子`, account.name);
+      else log('success', '今日已签到（本轮无新增豆子）', account.name);
+      return { success: true, reward, already: reward === 0 };
     }
     log('info', `签到未成功: ${res.data?.msg || '未知原因'}`, account.name);
     return { success: false, message: res.data?.msg || '签到未成功' };
@@ -471,501 +483,6 @@ async function claimAllRewards(apiXhInstance, account, tasks = []) {
   return { results, claimed };
 }
 
-// ========= 答题英雄（笔墨演武）=========
-// 说明：答题页是服务端直出的 H5，题目（含正确选项序号 answer）就在页面数据里，
-// 客户端只需在答完 10 题时 POST 一次 answers 数组，所以这里可以纯接口完成。
-function decryptH5Payload(payload) {
-  const key = Buffer.from(CONFIG.QUIZ.AES_KEY, 'utf8');
-  const decipher = crypto.createDecipheriv('aes-256-cbc', key, key.subarray(0, 16));
-  const text = Buffer.concat([decipher.update(payload, 'base64'), decipher.final()]).toString('utf8');
-  return JSON.parse(text);
-}
-
-// H5 接口可能返回加密串（App-Code 1），也可能返回明文 JSON（App-Code 2），两种都兼容
-function normalizeH5Body(body) {
-  if (body === null || body === undefined) return null;
-  if (typeof body === 'object') return body;
-  if (typeof body !== 'string') return null;
-  const text = body.trim();
-  if (text.startsWith('{') || text.startsWith('[')) {
-    try { return JSON.parse(text); } catch (_) { return null; }
-  }
-  try {
-    return decryptH5Payload(text);
-  } catch (err) {
-    try { return JSON.parse(text); } catch (_) { return null; }
-  }
-}
-
-function isH5Ok(body) {
-  return Boolean(body) && (body.code === 0 || body.code === 1000 || body.success === true);
-}
-
-// 从答题页的 Next flight 数据里取出题目数组
-function extractQuizQuestions(html) {
-  if (typeof html !== 'string' || !html) return null;
-  const parts = [];
-  const re = /self\.__next_f\.push\(\[1,("(?:[^"\\]|\\.)*")\]\)/g;
-  let m;
-  while ((m = re.exec(html))) {
-    try { parts.push(JSON.parse(m[1])); } catch (_) { /* 跳过坏片段 */ }
-  }
-  const flight = parts.join('\n');
-  const key = '"data":[';
-  const start = flight.indexOf(key);
-  if (start < 0) return null;
-
-  // 从 '[' 开始做括号配平，注意跳过字符串里的括号和转义引号
-  let i = start + key.length - 1;
-  let depth = 0, inStr = false, esc = false;
-  for (; i < flight.length; i++) {
-    const ch = flight[i];
-    if (inStr) {
-      if (esc) esc = false;
-      else if (ch === '\\') esc = true;
-      else if (ch === '"') inStr = false;
-      continue;
-    }
-    if (ch === '"') inStr = true;
-    else if (ch === '[' || ch === '{') depth++;
-    else if (ch === ']' || ch === '}') {
-      depth--;
-      if (depth === 0) { i++; break; }
-    }
-  }
-  let data;
-  try { data = JSON.parse(flight.slice(start + key.length - 1, i)); } catch (err) { return null; }
-  if (!Array.isArray(data) || !data.length) return null;
-
-  return data.map((q, idx) => {
-    let options = [];
-    try { options = JSON.parse(q.options); } catch (_) { options = []; }
-    return {
-      index: idx + 1,
-      question: q.question,
-      options,
-      answer: Number(q.answer),
-      author: q.user_name || ''
-    };
-  }).filter(q => q.question && q.options.length && q.answer >= 1 && q.answer <= q.options.length);
-}
-
-async function getQuizInfo(apiXhInstance, account) {
-  try {
-    const res = await requestWithRetry(apiXhInstance, 'get', CONFIG.QUIZ.INFO_PATH);
-    const body = normalizeH5Body(res.data);
-    if (!body) return null;
-    if (!isH5Ok(body)) {
-      log('warning', `答题信息获取失败: ${body.msg || body.message || JSON.stringify(body).slice(0, 120)}`, account.name);
-      return null;
-    }
-    return body.data || null;
-  } catch (err) {
-    log('warning', `答题信息获取异常: ${err.message}`, account.name);
-    return null;
-  }
-}
-
-function readQuizCache() {
-  if (!CONFIG.QUIZ.USE_CACHE) return null;
-  try {
-    const raw = JSON.parse(fs.readFileSync(CONFIG.QUIZ.CACHE_FILE, 'utf8'));
-    const today = new Date().toISOString().slice(0, 10);
-    if (raw && raw.date === today && Array.isArray(raw.questions) && raw.questions.length) {
-      return raw.questions;
-    }
-  } catch (_) { /* 没有缓存或已损坏 */ }
-  return null;
-}
-
-function writeQuizCache(questions) {
-  if (!CONFIG.QUIZ.USE_CACHE) return;
-  try {
-    fs.writeFileSync(CONFIG.QUIZ.CACHE_FILE, JSON.stringify({
-      date: new Date().toISOString().slice(0, 10),
-      questions
-    }, null, 2), 'utf8');
-  } catch (err) {
-    log('warning', `答题缓存写入失败: ${err.message}`);
-  }
-}
-
-// 拉取当日题目：优先用当天缓存，避免重复消耗挑战次数
-async function fetchQuizQuestions(account) {
-  const cached = readQuizCache();
-  if (cached) {
-    log('info', `使用今日缓存的题目（${cached.length} 题），不再消耗挑战次数`, account.name);
-    return cached;
-  }
-  // 答题页是 SSR 的，需要带 token：cookie sessionid（线上）/ URL 参数（小程序内嵌）都带上
-  const quizToken = account.appToken || account.token;
-  const url = `${CONFIG.QUIZ.H5_URL}?c=${CONFIG.APP_CODE}&token=${encodeURIComponent(quizToken)}`;
-  const res = await requestWithRetry(axios.create({
-    timeout: CONFIG.REQUEST_TIMEOUT,
-    headers: {
-      'Cookie': `sessionid=${quizToken}`,
-      'Authorization': `Bearer ${quizToken}`,
-      'App-Code': CONFIG.APP_CODE,
-      'App-System': 'weixin',
-      'User-Agent': 'Mozilla/5.0 (Linux; Android 12) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Mobile Safari/537.36'
-    }
-  }), 'get', url);
-  const questions = extractQuizQuestions(res.data);
-  if (!questions) return null;
-  writeQuizCache(questions);
-  return questions;
-}
-
-async function submitQuizAnswers(apiXhInstance, account, answers) {
-  const res = await requestWithRetry(apiXhInstance, 'post', CONFIG.QUIZ.SUBMIT_PATH, { answers });
-  const body = normalizeH5Body(res.data);
-  if (!body) return { ok: false, message: '无法解析响应' };
-  if (!isH5Ok(body)) return { ok: false, message: body.msg || body.message || JSON.stringify(body).slice(0, 120) };
-  return { ok: true, data: body.data || {} };
-}
-
-async function claimQuizBonus(apiXhInstance, account) {
-  try {
-    const res = await requestWithRetry(apiXhInstance, 'post', CONFIG.QUIZ.BONUS_PATH, {});
-    const body = normalizeH5Body(res.data);
-    if (!body) return { ok: false, message: '无法解析响应' };
-    if (!isH5Ok(body)) return { ok: false, message: body.msg || body.message || '领取失败' };
-    return { ok: true, data: body.data || {} };
-  } catch (err) {
-    return { ok: false, message: err.message };
-  }
-}
-
-async function runQuizTask(apiXhInstance, account) {
-  const result = { ok: false, rounds: 0, value: 0, coin: 0, answers: 0, bonus: 0, message: '' };
-  if (!CONFIG.QUIZ.ENABLED) return result;
-
-  const info = await getQuizInfo(apiXhInstance, account);
-  if (!info) { result.message = '题目信息不可用'; return result; }
-
-  log('info', `答题进度: 今日 ${info.today_times ?? 0}/${CONFIG.QUIZ.DAILY_LIMIT} 次, 我的贡献 ${info.my_value ?? 0}, 城池耐久 ${info.current_value ?? 0}/${info.total_value ?? 0}`, account.name);
-
-  if (info.is_today_finish) {
-    log('info', '今日答题已完成，跳过', account.name);
-    result.ok = true;
-    result.message = '今日已完成';
-    return result;
-  }
-  // 一天多次运行时的去重：服务端已记录今天答过几轮，够了就不再开新一轮
-  if (Number(info.today_times ?? 0) >= CONFIG.QUIZ.DAILY_ROUNDS) {
-    log('info', `今日已答 ${info.today_times} 轮（上限 ${CONFIG.QUIZ.DAILY_ROUNDS}），跳过答题`, account.name);
-    result.ok = true;
-    result.message = `今日已答 ${info.today_times} 轮`;
-    return result;
-  }
-  if ((info.today_times ?? 0) >= CONFIG.QUIZ.DAILY_LIMIT) {
-    log('warning', `今日挑战次数已用完（${info.today_times}/${CONFIG.QUIZ.DAILY_LIMIT}）`, account.name);
-    result.message = '次数已用完';
-    return result;
-  }
-
-  const testCount = CONFIG.QUIZ.TEST_ANSWER_COUNT;
-  for (let round = 1; round <= CONFIG.QUIZ.MAX_ROUNDS; round++) {
-    let questions;
-    try {
-      questions = await fetchQuizQuestions(account);
-    } catch (err) {
-      log('warning', `答题页获取失败: ${err.message}`, account.name);
-      result.message = err.message;
-      return result;
-    }
-    if (!questions || !questions.length) {
-      log('warning', '没拿到题目（可能次数已用完或 token 无效）', account.name);
-      result.message = '未获取到题目';
-      return result;
-    }
-
-    // 测试模式：只答前 N 题就"退出"，不提交，不消耗成绩
-    if (testCount > 0 && testCount < questions.length) {
-      const partial = questions.slice(0, testCount);
-      partial.forEach(q => log('info', `[测试] ${q.index}. ${q.question} → ${'ABCDEFG'[q.answer - 1]}. ${q.options[q.answer - 1]}`, account.name));
-      log('info', `测试模式：只答 ${testCount}/${questions.length} 题，未提交（本次不消耗答题成绩）`, account.name);
-      result.ok = true;
-      result.testMode = true;
-      result.answers = testCount;
-      result.rounds += 1;
-      result.message = `测试模式：答 ${testCount} 题未提交`;
-      break;
-    }
-
-    const answers = questions.map(q => q.answer);
-    log('info', `提交答案 ${answers.map((a, i) => `${i + 1}:${'ABCDEFG'[a - 1]}`).join(' ')}`, account.name);
-
-    const submit = await submitQuizAnswers(apiXhInstance, account, answers);
-    if (!submit.ok) {
-      log('warning', `答题提交失败: ${submit.message}`, account.name);
-      result.message = submit.message;
-      return result;
-    }
-    result.rounds += 1;
-    result.answers = questions.length;
-    result.value += Number(submit.data.get_value || 0);
-    result.coin += Number(submit.data.get_coin || 0);
-    log('success', `答题完成：贡献 +${submit.data.get_value || 0}, 咸豆 +${submit.data.get_coin || 0}`, account.name);
-    result.ok = true;
-
-    await sleep(CONFIG.REQUEST_INTERVAL);
-
-    // 打满一轮后看是否还有次数，没有就收工
-    const latest = await getQuizInfo(apiXhInstance, account);
-    if (!latest || latest.is_today_finish || (latest.today_times ?? 0) >= CONFIG.QUIZ.DAILY_LIMIT) break;
-  }
-
-  // 城池攻破有额外奖励
-  const after = await getQuizInfo(apiXhInstance, account);
-  if (after && after.is_bonus) {
-    const bonus = await claimQuizBonus(apiXhInstance, account);
-    if (bonus.ok) {
-      result.bonus = Number(bonus.data.value || bonus.data.coin || 0);
-      log('success', `答题奖励领取成功${result.bonus ? `（+${result.bonus}）` : ''}`, account.name);
-    } else {
-      log('warning', `答题奖励领取失败: ${bonus.message}`, account.name);
-    }
-  }
-  return result;
-}
-
-// ========= 每日评论 =========
-// 论坛接口：POST /api/topics/{id}/replies，正文字段是 contents（回复对象里就叫 contents）
-function readCommentCache() {
-  try {
-    const raw = JSON.parse(fs.readFileSync(CONFIG.COMMENT.CACHE_FILE, 'utf8'));
-    return raw && typeof raw === 'object' ? raw : null;
-  } catch (_) { return null; }
-}
-
-function writeCommentCache(postId) {
-  try {
-    fs.writeFileSync(CONFIG.COMMENT.CACHE_FILE, JSON.stringify({
-      date: new Date().toISOString().slice(0, 10),
-      postId
-    }), 'utf8');
-  } catch (_) { /* 写不了就算了，不影响主流程 */ }
-}
-
-async function postDailyComment(forumInstance, account, postIds = []) {
-  const result = { ok: false, postId: null, text: CONFIG.COMMENT.TEXT, message: '' };
-  if (!CONFIG.COMMENT.ENABLED) return result;
-  if (!postIds.length) { result.message = '没有可用帖子'; return result; }
-
-  const today = new Date().toISOString().slice(0, 10);
-  if (CONFIG.COMMENT.ONCE_PER_DAY) {
-    const cached = readCommentCache();
-    if (cached && cached.date === today) {
-      result.ok = true;
-      result.postId = cached.postId;
-      result.message = '今天已评论过';
-      log('info', `今天已在帖子 ${cached.postId} 评论过，跳过`, account.name);
-      return result;
-    }
-  }
-
-  const postId = postIds[0];
-  result.postId = postId;
-  log('info', `发表评论「${CONFIG.COMMENT.TEXT}」到帖子 ${postId}`, account.name);
-
-  const tryPost = async (payload) => {
-    const res = await requestWithRetry(forumInstance, 'post', `/api/topics/${postId}/replies`, payload);
-    return res.data || {};
-  };
-
-  try {
-    let body = await tryPost({ contents: CONFIG.COMMENT.TEXT });
-    // 字段名兜底：个别版本用 content 而不是 contents
-    if (body && body.code !== 0 && /参数|校验|不能为空|missing/i.test(String(body.msg || body.message || ''))) {
-      body = await tryPost({ content: CONFIG.COMMENT.TEXT });
-    }
-    if (body && body.code === 0) {
-      result.ok = true;
-      writeCommentCache(postId);
-      log('success', `评论成功：帖子 ${postId} ← 「${CONFIG.COMMENT.TEXT}」`, account.name);
-    } else {
-      result.message = (body && (body.msg || body.message)) || '未知响应';
-      log('warning', `评论失败: ${result.message}`, account.name);
-    }
-  } catch (err) {
-    result.message = err.message;
-    log('warning', `评论异常: ${err.message}`, account.name);
-  }
-  return result;
-}
-
-// ========= 公会每日任务 =========
-// 签到福利 → 公会福利 → 公会任务 → 每日任务：列表 status=1 可领，逐个 GET 领取
-async function getGuildDailyTasks(apiXhInstance, account) {
-  const res = await requestWithRetry(apiXhInstance, 'get', CONFIG.GUILD.DAILY_PATH);
-  const body = normalizeH5Body(res.data);
-  if (!body) return { tasks: null, message: '无法解析响应' };
-  if (!isH5Ok(body)) return { tasks: null, message: body.message || body.msg || '接口异常' };
-  return { tasks: Array.isArray(body.data) ? body.data : [], message: '' };
-}
-
-async function runGuildTask(apiXhInstance, account) {
-  const result = { ok: false, total: 0, claimable: 0, claimed: 0, points: 0, message: '' };
-  if (!CONFIG.GUILD.ENABLED) return result;
-
-  let list;
-  try {
-    list = await getGuildDailyTasks(apiXhInstance, account);
-  } catch (err) {
-    log('warning', `公会任务列表获取失败: ${err.message}`, account.name);
-    result.message = err.message;
-    return result;
-  }
-  if (!list.tasks) {
-    log('info', `公会任务跳过：${list.message}`, account.name);
-    result.message = list.message;
-    return result;
-  }
-
-  result.total = list.tasks.length;
-  const pending = list.tasks.filter(t => t && t.status === CONFIG.GUILD.STATUS_CLAIMABLE);
-  result.claimable = pending.length;
-  if (!pending.length) {
-    log('info', `公会任务：${result.total} 个任务，暂无可领取`, account.name);
-    result.ok = true;
-    result.message = '无待领取';
-    return result;
-  }
-
-  log('info', `公会任务：${result.total} 个，可领取 ${pending.length} 个`, account.name);
-  for (const task of pending) {
-    try {
-      const res = await requestWithRetry(apiXhInstance, 'get', CONFIG.GUILD.BONUS_PATH, {
-        taskId: task.id,
-        type: CONFIG.GUILD.DAILY_TYPE
-      });
-      const body = normalizeH5Body(res.data);
-      if (body && isH5Ok(body)) {
-        result.claimed++;
-        result.points += Number(task.bonusNum || 0);
-        log('success', `公会任务「${task.title}」领取成功 +${task.bonusNum || 0}积分`, account.name);
-      } else {
-        log('warning', `公会任务「${task.title}」领取失败: ${(body && (body.message || body.msg)) || '未知'}`, account.name);
-      }
-    } catch (err) {
-      log('warning', `公会任务「${task.title}」领取异常: ${err.message}`, account.name);
-    }
-    await sleep(800);
-  }
-  result.ok = result.claimed > 0;
-  result.message = result.claimed ? '已领取' : '领取失败';
-  return result;
-}
-
-// 补跑：进度没走完（手机先手动点过、帖子失效、接口抖动）时，换一批帖子再来一轮
-async function topUpDailyTasks(apiXhInstance, forumInstance, account, postIds = []) {
-  const analysis = analyzeTasks(await getTaskList(apiXhInstance, account));
-  const extra = [];
-  const likeTask = analysis.byId[CONFIG.KEY_TASKS.LIKE_10];
-  const viewTask = analysis.byId[CONFIG.KEY_TASKS.VIEW_3];
-
-  if (getNeedExecuteCount(likeTask) > 0 && postIds.length) {
-    log('info', `点赞任务未完成（${likeTask.progress}/${likeTask.target}），补跑`, account.name);
-    extra.push(...(await executeLikeTask(apiXhInstance, forumInstance, account, likeTask, postIds)).results);
-  }
-  if (getNeedExecuteCount(viewTask) > 0 && postIds.length) {
-    log('info', `浏览任务未完成（${viewTask.progress}/${viewTask.target}），补跑`, account.name);
-    extra.push(...(await executeViewTask(apiXhInstance, forumInstance, account, viewTask, postIds)).results);
-  }
-  return extra;
-}
-
-// 领奖：领取后重新拉一次，服务端有延迟时再补一轮
-async function claimUpdatedRewards(apiXhInstance, account) {
-  let claimed = 0, analysis = null;
-  for (let round = 1; round <= 2; round++) {
-    analysis = analyzeTasks(await getTaskList(apiXhInstance, account));
-    const r = await claimAllRewards(apiXhInstance, account, analysis.daily);
-    claimed += r.claimed;
-    if (round === 1) await sleep(1500);
-  }
-  const remaining = analysis.daily
-    .filter(t => t.status < CONFIG.TASK_STATUS.COMPLETED)
-    .map(t => `${t.desc || t.id} ${t.progress}/${t.target}`);
-  return {
-    claimed,
-    tasks: { total: analysis.total, completed: analysis.completed },
-    remaining
-  };
-}
-
-// ========= 赚社区币 · 每日赚币 =========
-// 我的 → 赚社区币 → 每日赚币：分组列表里 taskClazz=1 那组，progressStatus=1 即可领
-async function getCoinTaskGroups(apiXhInstance, account) {
-  const res = await requestWithRetry(apiXhInstance, 'get', CONFIG.COIN.LIST_PATH);
-  const body = normalizeH5Body(res.data);
-  if (!body) return { groups: null, message: '无法解析响应' };
-  if (!isH5Ok(body)) return { groups: null, message: body.message || body.msg || '接口异常' };
-  return { groups: Array.isArray(body.data) ? body.data : [], message: '' };
-}
-
-async function runCoinTask(apiXhInstance, account) {
-  const result = { ok: false, total: 0, claimable: 0, claimed: 0, coin: 0, message: '' };
-  if (!CONFIG.COIN.ENABLED) return result;
-
-  let list;
-  try {
-    list = await getCoinTaskGroups(apiXhInstance, account);
-  } catch (err) {
-    log('warning', `每日赚币任务列表获取失败: ${err.message}`, account.name);
-    result.message = err.message;
-    return result;
-  }
-  if (!list.groups) {
-    log('info', `每日赚币跳过：${list.message}`, account.name);
-    result.message = list.message;
-    return result;
-  }
-
-  // 优先取"每日赚币"分组；结构变化时退化为扫全部分组
-  const group = list.groups.find(g => g && g.taskClazz === CONFIG.COIN.CLAZZ) || null;
-  const tasks = group && Array.isArray(group.taskInfos)
-    ? group.taskInfos
-    : [].concat(...list.groups.map(g => (g && g.taskInfos) || []));
-
-  result.total = tasks.length;
-  const pending = tasks.filter(t => t && t.progressStatus === CONFIG.COIN.STATUS_CLAIMABLE && t.taskProgressId);
-  result.claimable = pending.length;
-  if (!pending.length) {
-    log('info', `每日赚币：${result.total} 个任务，暂无可领取`, account.name);
-    result.ok = true;
-    result.message = '无待领取';
-    return result;
-  }
-
-  log('info', `每日赚币：${result.total} 个任务，可领取 ${pending.length} 个`, account.name);
-  for (const task of pending) {
-    try {
-      const res = await requestWithRetry(apiXhInstance, 'post', CONFIG.COIN.CLAIM_PATH, {
-        taskProgressId: task.taskProgressId
-      });
-      const body = normalizeH5Body(res.data);
-      if (body && isH5Ok(body)) {
-        result.claimed++;
-        const coin = (task.rewardInfos || [])
-          .filter(r => r && r.type === 1)
-          .reduce((sum, r) => sum + Number(r.amount || 0), 0);
-        result.coin += coin;
-        log('success', `每日赚币「${task.taskDesc}」领取成功${coin ? ` +${coin}社区币` : ''}`, account.name);
-      } else {
-        log('warning', `每日赚币「${task.taskDesc}」领取失败: ${(body && (body.message || body.msg)) || '未知'}`, account.name);
-      }
-    } catch (err) {
-      log('warning', `每日赚币「${task.taskDesc}」领取异常: ${err.message}`, account.name);
-    }
-    await sleep(800);
-  }
-  result.ok = result.claimed > 0;
-  result.message = result.claimed ? '已领取' : '领取失败';
-  return result;
-}
-
 // ========= 单账号处理主流程 =========
 async function processAccount(account) {
   const result = { name: account.name, signIn: { success: false, reward: 0 }, userInfo: null, tasks: { total: 0, completed: 0 }, dailyResults: [], rewards: { claimed: 0 } };
@@ -1018,23 +535,10 @@ async function processAccount(account) {
 
     // 领奖
     await sleep(1000);
-    const claimResult = await claimUpdatedRewards(apiXh, account);
-    result.rewards.claimed = claimResult.claimed;
-    result.tasks = claimResult.tasks;
-    result.remaining = claimResult.remaining;
-    if (claimResult.remaining.length) {
-      log('warning', `仍有任务未完成: ${claimResult.remaining.join('、')}`, account.name);
-    }
-
-    // 公会每日任务领取（放在最后）
-    await sleep(500);
-    result.guild = await runGuildTask(apiXh, account);
-
-    // 赚社区币 · 每日赚币领取（真正最后一步）
-    await sleep(500);
-    result.coin = await runCoinTask(apiXh, account);
-
-    log('success', `处理完成，签到${result.signIn.success ? '成功' : '失败'}, 领取 ${claimResult.claimed} 个奖励`, account.name);
+    const updated = analyzeTasks(await getTaskList(apiXh, account));
+    const rewardResults = await claimAllRewards(apiXh, account, updated.daily);
+    result.rewards.claimed = rewardResults.claimed;
+    log('success', `处理完成，签到${result.signIn.success ? '成功' : '失败'}, 领取 ${rewardResults.claimed} 个奖励`, account.name);
   } catch (err) {
     log('error', `处理失败: ${err.message}`, account.name);
   }
@@ -1047,41 +551,11 @@ function generateSummary(results) {
   let totalSignSuccess = 0;
   results.forEach((r, i) => {
     summary += `👤 账号 ${i + 1}: ${r.name}\n`;
-    summary += `  签到: ${r.signIn.success ? `✅ 成功 (+${r.signIn.reward}豆)` : `❌ 失败`}\n`;
+    summary += `  签到: ${r.signIn.success ? (r.signIn.reward > 0 ? `✅ 成功 (+${r.signIn.reward}豆)` : `✅ 今日已签到`) : `❌ 失败`}\n`;
     summary += `  任务完成: ${r.tasks.completed}/${r.tasks.total}\n`;
     summary += `  领取奖励: ${r.rewards.claimed} 个\n`;
     const successCount = (r.dailyResults || []).filter(x => x.includes('✅')).length;
-    summary += `  每日任务成功: ${successCount} 次\n`;
-    if (r.quiz) {
-      const q = r.quiz;
-      if (q.testMode) {
-        summary += `  答题英雄: 🧪 测试模式，答 ${q.answers} 题未提交\n`;
-      } else if (q.answers) {
-        summary += `  答题英雄: ✅ ${q.rounds} 轮 / ${q.answers} 题, 贡献 +${q.value}, 咸豆 +${q.coin}` +
-          (q.bonus ? `, 破城奖励 +${q.bonus}` : '') + `\n`;
-      } else if (/今日已/.test(q.message || '')) {
-        summary += `  答题英雄: ℹ️ ${q.message}\n`;
-      } else {
-        summary += `  答题英雄: ⚠️ ${q.message || '未执行'}\n`;
-      }
-    }
-    if (r.remaining && r.remaining.length) summary += `  ⚠️ 未完成: ${r.remaining.join('、')}\n`;
-    if (r.comment) {
-      const c = r.comment;
-      if (c.ok) summary += `  每日评论: ✅ 帖子 ${c.postId} ← 「${c.text}」${c.message === '今天已评论过' ? '（今日已发）' : ''}\n`;
-      else summary += `  每日评论: ⚠️ ${c.message || '未执行'}\n`;
-    }
-    if (r.guild) {
-      const g = r.guild;
-      if (g.claimed) summary += `  公会任务: ✅ 领取 ${g.claimed}/${g.claimable} 个, +${g.points} 积分\n`;
-      else summary += `  公会任务: ${g.message || '无待领取'}\n`;
-    }
-    if (r.coin) {
-      const c = r.coin;
-      if (c.claimed) summary += `  每日赚币: ✅ 领取 ${c.claimed}/${c.claimable} 个, +${c.coin} 社区币\n`;
-      else summary += `  每日赚币: ${c.message || '无待领取'}\n`;
-    }
-    summary += `\n`;
+    summary += `  每日任务成功: ${successCount} 次\n\n`;
     if (r.signIn.success) totalSignSuccess++;
   });
   summary += `📈 总体统计:\n  签到成功: ${totalSignSuccess}/${results.length} 个账号\n`;
@@ -1116,4 +590,4 @@ if (require.main === module) {
   main().catch(e => { console.error('❌ 脚本执行失败:', e); process.exit(1); });
 }
 
-module.exports = { main, _internal: { extractQuizQuestions, normalizeH5Body, decryptH5Payload, postDailyComment, runGuildTask, runCoinTask } };
+module.exports = { main };
