@@ -3,8 +3,13 @@
  * 小程序：三国咸话
  * 变量名：SGS_TOKENS
  * 变量值：格式为 备注+++token+++clientId(+++appToken)
- *   - appToken 可选，只有"答题英雄"需要：答题页是 APP 的 H5，可能要 APP 端的 RS256 token。
- *     不填则复用前面的 token，若答题报"未获取到题目"，就补上这一项。
+ *   - appToken 必填（想跑答题的话）：答题页是 APP 的 SSR 页面，只认 APP 端 RS256 token，
+ *     小程序 token 拿不到题目（实测：同样请求换 APP token 立刻出题）。
+ *   - 取法：在仓库根目录执行
+ *       powershell -ExecutionPolicy Bypass -File tools/get-app-token.ps1
+ *     （需要 MuMu 模拟器里装着、登录着三国咸话 APP）
+ *   - 有效期约 48 小时，过期后答题会提示"APP token 已过期"，重跑上面脚本更新 Secret 即可。
+ *   - 不填也能跑，只是答题那步会被跳过并给出提示，不影响其他任务。
  * 示例（使用您抓包中的数据）：
  * 我的账号+++eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJleHAiOjE3ODkzNDMxMTksImlhdCI6MTc4Njc1MTExOSwiaXNzIjoiY210LXByb2plY3QiLCJqdGkiOiIxMmE4MzI4YS1hODk5LTRlYjQtYWI1Ny0xNTAxY2MyNGEzOGYiLCJuYmYiOjE3ODY3NTExMTksInBydiI6InIyb2o4Yzg1eG82dWF2Y253bG5venZzNmR2MGp1bmZqZzJmdTBuaWFpb3B6bW5pbyIsInN1YiI6IjU4NTg3OSJ9.GhqyT-XVC_FV_TYT2AiowcmepH6T4KE5NJo27_Jc7T4+++f6ec8ffe-3f4c-43e1-8d24-9021af8c6886
  *
@@ -223,6 +228,28 @@ function createRequestInstance(account) {
   });
 
   return { apiXh, forum };
+}
+
+// 答题相关的接口（含答题页 SSR）只认 APP 端 token，这里单独建一个实例
+function createAppInstance(account) {
+  const inst = axios.create({
+    baseURL: CONFIG.BASE_URL,
+    timeout: CONFIG.REQUEST_TIMEOUT,
+    headers: {
+      'Authorization': `Bearer ${account.appToken}`,
+      'App-System': 'h5',
+      'App-Code': '1',
+      'App-Version': '5.2.1',
+      'client-Id': '',
+      'AppVersion-Code': '',
+      'Content-Type': 'application/json'
+    }
+  });
+  inst.interceptors.response.use(
+    r => r,
+    e => { throw (e.response ? new Error(JSON.stringify({ status: e.response.status, data: e.response.data })) : e); }
+  );
+  return inst;
 }
 
 // ========= 公共请求封装 =========
@@ -485,6 +512,32 @@ async function claimAllRewards(apiXhInstance, account, tasks = []) {
 // ========= 答题英雄（笔墨演武）=========
 // 说明：答题页是服务端直出的 H5，题目（含正确选项序号 answer）就在页面数据里，
 // 客户端只需在答完 10 题时 POST 一次 answers 数组，所以这里可以纯接口完成。
+function decodeJwtPayload(token) {
+  try {
+    const part = String(token).split('.')[1];
+    if (!part) return null;
+    const b64 = part.replace(/-/g, '+').replace(/_/g, '/');
+    return JSON.parse(Buffer.from(b64, 'base64').toString('utf8'));
+  } catch (_) {
+    return null;
+  }
+}
+
+// 答题页只认 APP 端 token：检查有没有、有没有过期
+function checkAppToken(appToken) {
+  if (!appToken) {
+    return { ok: false, message: '需要 APP 端 token（SGS_TOKENS 第 4 段），小程序 token 取不到题目' };
+  }
+  const payload = decodeJwtPayload(appToken);
+  if (!payload || !payload.exp) return { ok: true };   // 解不开就当没信息，交给服务端判断
+  const leftMs = payload.exp * 1000 - Date.now();
+  if (leftMs <= 0) {
+    return { ok: false, message: 'APP token 已过期，请更新 SGS_TOKENS 第 4 段' };
+  }
+  const hours = Math.floor(leftMs / 3600000);
+  return { ok: true, expiringSoon: hours < 24, message: `还有约 ${hours} 小时过期，记得更新` };
+}
+
 function decryptH5Payload(payload) {
   const key = Buffer.from(CONFIG.QUIZ.AES_KEY, 'utf8');
   const decipher = crypto.createDecipheriv('aes-256-cbc', key, key.subarray(0, 16));
@@ -650,6 +703,17 @@ async function claimQuizBonus(apiXhInstance, account) {
 async function runQuizTask(apiXhInstance, account) {
   const result = { ok: false, rounds: 0, value: 0, coin: 0, answers: 0, bonus: 0, message: '' };
   if (!CONFIG.QUIZ.ENABLED) return result;
+
+  // 答题页是 APP 的 SSR 页面，只认 APP 端 token（小程序 token 拿不到题目）
+  const appTokenState = checkAppToken(account.appToken);
+  if (!appTokenState.ok) {
+    log('warning', `答题跳过：${appTokenState.message}`, account.name);
+    result.message = appTokenState.message;
+    return result;
+  }
+  if (appTokenState.expiringSoon) {
+    log('warning', `答题用的 APP token ${appTokenState.message}`, account.name);
+  }
 
   const info = await getQuizInfo(apiXhInstance, account);
   if (!info) { result.message = '题目信息不可用'; return result; }
@@ -838,8 +902,11 @@ async function runHeatTask(apiXhInstance, account) {
   result.claimable = pending.length;
 
   if (!pending.length) {
-    const next = (rewards.find(r => !r.received) || {}).heatThreshold;
-    log('info', `热力奖励：热力 ${heatValue}，暂无可领取${next ? `（下一档 ${next}）` : ''}`, account.name);
+    // rewards 是按门槛倒序排的，取"未领且高于当前热力值"里门槛最小的那个才是下一档
+    const next = rewards
+      .filter(r => r && r.id !== 'last' && !r.received && Number(r.heatThreshold || 0) > heatValue)
+      .sort((a, b) => Number(a.heatThreshold) - Number(b.heatThreshold))[0];
+    log('info', `热力奖励：热力 ${heatValue}，暂无可领取${next ? `（下一档 ${next.heatThreshold}）` : ''}`, account.name);
     result.ok = true;
     result.message = '无待领取';
     return result;
@@ -1083,9 +1150,9 @@ async function processAccount(account) {
       result.dailyResults.push(...await executeShareTask(apiXh, account, shareTask));
     }
 
-    // 答题英雄（笔墨演武）
+    // 答题英雄（笔墨演武）：有 APP token 就走 APP 通道（答题页只认它）
     await sleep(500);
-    result.quiz = await runQuizTask(apiXh, account);
+    result.quiz = await runQuizTask(account.appToken ? createAppInstance(account) : apiXh, account);
 
     // 补跑一轮：用更深的帖子池，把没满的任务补上
     await sleep(CONFIG.REQUEST_INTERVAL);
@@ -1139,7 +1206,7 @@ function generateSummary(results) {
       } else if (q.answers) {
         summary += `  答题英雄: ✅ ${q.rounds} 轮 / ${q.answers} 题, 贡献 +${q.value}, 咸豆 +${q.coin}` +
           (q.bonus ? `, 破城奖励 +${q.bonus}` : '') + `\n`;
-      } else if (/今日已/.test(q.message || '')) {
+      } else if (/今日已|需要 APP 端 token|已过期/.test(q.message || '')) {
         summary += `  答题英雄: ℹ️ ${q.message}\n`;
       } else {
         summary += `  答题英雄: ⚠️ ${q.message || '未执行'}\n`;
@@ -1201,4 +1268,4 @@ if (require.main === module) {
   main().catch(e => { console.error('❌ 脚本执行失败:', e); process.exit(1); });
 }
 
-module.exports = { main, _internal: { extractQuizQuestions, normalizeH5Body, decryptH5Payload, postDailyComment, runGuildTask, runCoinTask, runHeatTask } };
+module.exports = { main, _internal: { extractQuizQuestions, normalizeH5Body, decryptH5Payload, postDailyComment, runGuildTask, runCoinTask, runHeatTask, runQuizTask, checkAppToken } };
