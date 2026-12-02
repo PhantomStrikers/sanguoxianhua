@@ -7,7 +7,8 @@
  *   - 第 2 段 token 两种都支持，脚本按 JWT 头部的 alg 自动识别，不用加开关：
  *       ① HS256（小程序/论坛 token，iss=cmt-project）：论坛签到 + api-xh，全功能
  *       ② RS256（模拟器 APP 的 token，alg=RS256）：自动进入 APP 模式，
- *          签到改走 api-forum-act 的活动签到接口，跳过论坛专属功能（每日评论、帖子详情）；
+ *          签到改走 api-forum-act 的活动签到接口；评论走 api-xh 的 /postings/releaseReply，
+ *          帖子详情（论坛 /api/topics 接口）仍跳过；
  *          此时第 3 段 clientId 可留空，第 4 段可留空（会用第 2 段跑答题）
  *   - appToken 必填（想跑答题的话）：答题页是 APP 的 SSR 页面，只认 APP 端 RS256 token，
  *     小程序 token 拿不到题目（实测：同样请求换 APP token 立刻出题）。
@@ -1166,7 +1167,8 @@ async function runQuizTask(apiXhInstance, account) {
 }
 
 // ========= 每日评论 =========
-// 论坛接口：POST /api/topics/{id}/replies，正文字段是 contents（回复对象里就叫 contents）
+// 小程序/论坛：POST /api/topics/{id}/replies，正文字段 contents（HS256）
+// APP：POST /postings/releaseReply，字段 postId/content/gameId（安卓原生头 + RS256）
 function readCommentCache() {
   try {
     const raw = JSON.parse(fs.readFileSync(CONFIG.COMMENT.CACHE_FILE, 'utf8'));
@@ -1183,14 +1185,9 @@ function writeCommentCache(postId) {
   } catch (_) { /* 写不了就算了，不影响主流程 */ }
 }
 
-async function postDailyComment(forumInstance, account, postIds = []) {
+async function postDailyComment({ apiXh, forum }, account, postIds = []) {
   const result = { ok: false, postId: null, text: CONFIG.COMMENT.TEXT, message: '' };
-  if (!CONFIG.COMMENT.ENABLED) return result;
-  if (account.mode === 'app') {
-    result.message = 'APP 模式无论坛评论接口，已跳过';
-    log('info', 'APP 模式跳过每日评论（评论走论坛 HS256 鉴权）', account.name);
-    return result;
-  }
+  if (!CONFIG.COMMENT.ENABLED) { result.message = '已关闭'; return result; }
   if (!postIds.length) { result.message = '没有可用帖子'; return result; }
 
   const today = new Date().toISOString().slice(0, 10);
@@ -1207,10 +1204,37 @@ async function postDailyComment(forumInstance, account, postIds = []) {
 
   const postId = postIds[0];
   result.postId = postId;
+
+  // APP 端：帖子服务直接评论（安卓原生头 + RS256），返回 code 1000
+  if (account.mode === 'app') {
+    log('info', `发表评论「${CONFIG.COMMENT.TEXT}」到帖子 ${postId}（APP 通道）`, account.name);
+    try {
+      const res = await requestWithRetry(apiXh, 'post', '/postings/releaseReply', {
+        postId,
+        content: CONFIG.COMMENT.TEXT,
+        gameId: Number(CONFIG.GAME_ID),
+        replyCommenter: false
+      });
+      const body = res.data || {};
+      if (body.code === 1000) {
+        result.ok = true;
+        writeCommentCache(postId);
+        log('success', `评论成功：帖子 ${postId} ← 「${CONFIG.COMMENT.TEXT}」`, account.name);
+      } else {
+        result.message = body.message || '未知响应';
+        log('warning', `评论失败: ${result.message}`, account.name);
+      }
+    } catch (err) {
+      result.message = err.message;
+      log('warning', `评论异常: ${err.message}`, account.name);
+    }
+    return result;
+  }
+
   log('info', `发表评论「${CONFIG.COMMENT.TEXT}」到帖子 ${postId}`, account.name);
 
   const tryPost = async (payload) => {
-    const res = await requestWithRetry(forumInstance, 'post', `/api/topics/${postId}/replies`, payload);
+    const res = await requestWithRetry(forum, 'post', `/api/topics/${postId}/replies`, payload);
     return res.data || {};
   };
 
@@ -1688,7 +1712,7 @@ async function processAccount(account) {
     const shareTask = pickDailyTask(taskAnalysis, CONFIG.KEY_TASKS.SHARE_1, CONFIG.KEY_TASKS.SHARE_RE);
 
     // ① 先发一条每日评论（首页帖子下，每天一次）
-    result.comment = await postDailyComment(forum, account, postIds);
+    result.comment = await postDailyComment({ apiXh, forum }, account, postIds);
     await sleep(CONFIG.REQUEST_INTERVAL);
 
     if (likeTask && postIds.length) {
