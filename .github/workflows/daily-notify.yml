@@ -1,0 +1,55 @@
+name: Daily Notify
+
+on:
+  schedule:
+    # 北京时间每天 06:00（GitHub cron 是 UTC，22:00 UTC 前一天 = 06:00 CST）
+    - cron: '0 22 * * *'
+  workflow_dispatch: # 手动触发，方便测试
+
+permissions:
+  contents: write # 需要提交 .state/ 下的游标
+
+concurrency:
+  group: daily-notify
+  cancel-in-progress: false
+
+jobs:
+  notify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # 状态提交前要 rebase，需要完整历史
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      # 不需要 npm install：脚本只用 Node 内置 fetch
+      - name: Push answer & activation codes
+        env:
+          SERVERCHAN_KEY: ${{ secrets.SERVERCHAN_KEY }}
+          PUSHPLUS_TOKEN: ${{ secrets.PUSHPLUS_TOKEN }}
+          WXPUSHER_SPT: ${{ secrets.WXPUSHER_SPT }}
+          WXPUSHER_TOKEN: ${{ secrets.WXPUSHER_TOKEN }}
+          WXPUSHER_UID: ${{ secrets.WXPUSHER_UID }}
+          WECOM_WEBHOOK: ${{ secrets.WECOM_WEBHOOK }}
+        run: node notify.js
+
+      # 即使推送失败也提交已写入的游标，避免下次重复推同一条
+      - name: Commit state
+        if: always()
+        run: |
+          if git status --porcelain .state | grep -q .; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add .state
+            git commit -m "chore(state): 更新答案/激活码游标 [skip ci]"
+            git pull --rebase --autostash
+            git push
+          else
+            echo "状态无变化，不提交"
+          fi

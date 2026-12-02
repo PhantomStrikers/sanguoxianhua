@@ -1,6 +1,11 @@
 {
   "name": "sanguosha-daily",
   "version": "1.0.0",
+  "scripts": {
+    "notify": "node notify.js",
+    "notify-answer": "node notify-answer.js",
+    "notify-code": "node notify-code.js"
+  },
   "dependencies": {
     "axios": "^1.6.0"
   }

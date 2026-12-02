@@ -2,7 +2,13 @@
 /**
  * 小程序：三国咸话
  * 变量名：SGS_TOKENS
- * 变量值：格式为 备注+++token+++clientId(+++appToken)
+ * 变量值：格式为 token，或 备注+++token+++clientId(+++appToken)
+ *   - 只有一个账号时可直接只填 token（备注省略，显示为「默认账号」），不用写 +++
+ *   - 第 2 段 token 两种都支持，脚本按 JWT 头部的 alg 自动识别，不用加开关：
+ *       ① HS256（小程序/论坛 token，iss=cmt-project）：论坛签到 + api-xh，全功能
+ *       ② RS256（模拟器 APP 的 token，alg=RS256）：自动进入 APP 模式，
+ *          签到改走 api-forum-act 的活动签到接口，跳过论坛专属功能（每日评论、帖子详情）；
+ *          此时第 3 段 clientId 可留空，第 4 段可留空（会用第 2 段跑答题）
  *   - appToken 必填（想跑答题的话）：答题页是 APP 的 SSR 页面，只认 APP 端 RS256 token，
  *     小程序 token 拿不到题目（实测：同样请求换 APP token 立刻出题）。
  *   - 取法：在仓库根目录执行
@@ -11,7 +17,9 @@
  *   - 有效期约 48 小时，过期后答题会提示"APP token 已过期"，重跑上面脚本更新 Secret 即可。
  *   - 不填也能跑，只是答题那步会被跳过并给出提示，不影响其他任务。
  * 示例（使用您抓包中的数据）：
- * 我的账号+++eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJleHAiOjE3ODkzNDMxMTksImlhdCI6MTc4Njc1MTExOSwiaXNzIjoiY210LXByb2plY3QiLCJqdGkiOiIxMmE4MzI4YS1hODk5LTRlYjQtYWI1Ny0xNTAxY2MyNGEzOGYiLCJuYmYiOjE3ODY3NTExMTksInBydiI6InIyb2o4Yzg1eG82dWF2Y253bG5venZzNmR2MGp1bmZqZzJmdTBuaWFpb3B6bW5pbyIsInN1YiI6IjU4NTg3OSJ9.GhqyT-XVC_FV_TYT2AiowcmepH6T4KE5NJo27_Jc7T4+++f6ec8ffe-3f4c-43e1-8d24-9021af8c6886
+ * 我的账号+++eyJhbGciOiJIUzI1NiIsI......+++f6ec8ffe-3f4c-43e1-8d24-9021af8c6886
+ * 或者单账号省略备注：
+ * eyJhbGciOiJSUzI1NiIsI......
  *
  * 答题（笔墨演武）相关开关：
  *   SGS_QUIZ=0            关闭答题（默认开启）
@@ -24,6 +32,8 @@
  *   SGS_COMMENT_TEXT=666  评论内容
  *   SGS_COMMENT_FORCE=1   忽略"今天已评论"的记录，强制再发一次
  *   SGS_COIN=0            关闭「赚社区币-每日赚币」领取（默认开启，放在流程最后一步）
+ *   SGS_POST=0            关闭每日发帖（默认开启；APP 模式专用，一天一帖，板块闲言闲语）
+ *   SGS_PET=0             关闭喵喵代理人（默认开启；排在每日赚币之后：喂猫粮 + 带食物派遣 + 领派遣奖励）
  */
 
 const axios = require('axios');
@@ -50,6 +60,28 @@ const CONFIG = {
   APP_CODE: '2',
   GAME_ID: '2',
 
+  // ===== APP（安卓端）模式 =====
+  // 第 2 段填的是 APP 的 RS256 token 时自动启用。
+  // 关键：APP 通道必须用原生安卓的请求头；只要带上 client-Id 或 App-System: weixin，
+  // 服务端就会按小程序通道验签，RS256 token 一律 401（code 1003 暂未登录或token已经过期）。
+  APP_MODE: {
+    VERSION: '8.3.0',
+    VERSION_CODE: '830',
+    ACT_URL: 'https://api-forum-act.sanguosha.cn',
+    SIGNIN_LOTTERY: '/act/v1/signin/lottery',  // POST {} 抽签签到，返回 rewardCoin/coinBalance
+    SIGNIN_HOME: '/act/v1/signin/home'         // GET 签到状态 todaySigned/monthSigned
+  },
+
+  // ===== 活动好礼（每周/每月累计签到）=====
+  // APP 里「签到福利」入口打开的 H5：https://xh.sanguosha.cn/h5/beans
+  // 走 api-xh 的 H5 头（App-System: h5、App-Code: 1、client-Id 留空、App-Version 5.2.1）。
+  // 注意：签到和「累计奖励」领取是同一个接口——/user/sign/checkin 会一并发放当天签到奖励和
+  // 已经达成的累计档位奖励（1-7 天 / 6/12/18/24 天），所以不需要单独的领奖接口。
+  WELFARE: {
+    HOME: '/user/sign/home',       // GET  ?gameId=2  今天是否已签 + 本周/本月累计天数 + 档位状态
+    CHECKIN: '/user/sign/checkin'  // POST {gameId:2}
+  },
+
   TASK_STATUS: { NOT_STARTED: -1, IN_PROGRESS: 0, COMPLETED: 1, REWARD_CLAIMED: 2 },
 
   EFFECTIVE_PARAMS: {
@@ -57,7 +89,13 @@ const CONFIG = {
     SHARE_TASK: { operateType: 2 }
   },
 
-  KEY_TASKS: { LIKE_10: 1001, VIEW_3: 1003, SHARE_1: 1004 },
+  // 每日任务用 taskId 定位，ID 对不上（版本/账号差异）时退回按任务描述匹配
+  KEY_TASKS: {
+    LIKE_10: 3030, LIKE_RE: /点赞/,
+    VIEW_3: 3029, VIEW_RE: /浏览/,
+    SHARE_1: 3033, SHARE_RE: /分享/,
+    POST_1: 3031, POST_RE: /图文帖|视频帖/
+  },
 
   // ===== 答题英雄（笔墨演武）=====
   // 题目由服务端直出在 H5 答题页里（含正确答案序号），提交接口只收一个 answers 数组。
@@ -91,6 +129,21 @@ const CONFIG = {
     STATUS_CLAIMED: 2                       // 已领取
   },
 
+  // ===== 每日发帖（咸豆任务：每日发表图文帖/视频帖1次）=====
+  // 只发纯文字帖：标题「今日水贴-YYYY年M月D日」，正文用狗屁不通生成器拼，板块固定闲言闲语。
+  // 接口：POST /postings/sendPost { title, content, labelId }（多传字段会被判 1018，别加 gameId）
+  // 注意：APP 端对发帖有等级/时段限额，超限返回 code 1023；脚本按任务状态 + 本地缓存做幂等，正常一天只发一帖。
+  POST: {
+    ENABLED: (process.env.SGS_POST ?? '1') !== '0',
+    SEND_PATH: '/postings/sendPost',
+    LABEL_ID: 5,              // 闲言闲语（channelId 2 · 三国杀移动版）
+    LABEL_NAME: '闲言闲语',
+    TITLE_PREFIX: '今日水贴',
+    MIN_CHARS: 120,           // 生成文案不足时再补一段，避免被判空/过短
+    ONCE_PER_DAY: true,
+    CACHE_FILE: path.join(__dirname, '.post-cache.json')
+  },
+
   // ===== 每日评论（首页帖子下发表一句）=====
   COMMENT: {
     ENABLED: (process.env.SGS_COMMENT ?? '1') !== '0',
@@ -108,6 +161,27 @@ const CONFIG = {
     CLAZZ: 1,                                   // 1=每日赚币
     STATUS_CLAIMABLE: 1,
     STATUS_CLAIMED: 2
+  },
+
+  // ===== 喵喵代理人（蒸蒸茶馆 → 来养猫!）派遣 =====
+  // 任务要在「每日赚币」之后跑：每日赚币前三个任务给的食物，正是派遣时要携带的道具。
+  // 每天派遣额度按「故事数」算：1/3/6/12 小时分别消耗 1/2/3/4 个，每日上限 4 个。
+  // 所以按时长从大到小依次尝试，塞得下就派；派遣奖励在小猫右边，领完就消失。
+  PET: {
+    ENABLED: (process.env.SGS_PET ?? '1') !== '0',
+    STATUS_PATH: '/act/v1/pet/mission/status',      // POST {} 派遣状态
+    DISPATCH_PATH: '/act/v1/pet/mission/dispatch',  // POST { duration, carriedItemIds }
+    CLAIM_PATH: '/act/v1/pet/mission/claim',        // POST {} 领取派遣奖励
+    REDDOT_PATH: '/act/v1/pet/mission/reward/reddot',
+    ITEMS_PATH: '/act/v1/pet/cabinet/items',        // 橱窗道具（type=food 可携带）
+    POINTS_PATH: '/act/v1/pet/points/balance',      // 派遣消耗的积分
+    FOOD_PATH: '/act/v1/pet/cat-food/balance',      // 每日猫粮余额（5 只，次日清零）
+    FEED_PATH: '/act/v1/pet/cat-food/feed',         // POST { dimension, quantity } 喂食
+    DIM_PATH: '/act/v1/pet/five-dimensions/info',   // 五维属性（喂食加对应维度）
+    DIMENSIONS: ['intellect', 'wealth', 'charm', 'power'],   // 喂食可选维度（affinity 靠每日互动）
+    DIM_NAMES: { intellect: '智慧', wealth: '财富', charm: '魅力', power: '武力' },
+    CARRY_MAX: 3,                                   // 一次最多带 3 件食物
+    LEVEL_ORDER: { S: 4, A: 3, B: 2, C: 1 }         // 食物品质，高的优先带
   },
 
   // ===== 签到福利 · 热力奖励（热力横幅）=====
@@ -168,21 +242,50 @@ async function retryable(fn, opts = {}) {
 }
 
 // ========= 账号管理 =========
+// 允许粘贴带 Bearer 前缀、或被 URL 编码过的 token（Bearer%20eyJ...）
+function normalizeToken(raw) {
+  let t = String(raw || '').trim();
+  if (/%20/i.test(t)) {
+    try { t = decodeURIComponent(t); } catch (_) { /* 保持原样 */ }
+  }
+  return t.replace(/^Bearer\s+/i, '').trim();
+}
+
+// 只看 JWT 头部（alg），用来判断这枚 token 是 APP 端（RS256）还是小程序端（HS256）
+function decodeJwtHeader(token) {
+  try {
+    const part = String(token).split('.')[0];
+    if (!part) return null;
+    const b64 = part.replace(/-/g, '+').replace(/_/g, '/');
+    return JSON.parse(Buffer.from(b64, 'base64').toString('utf8'));
+  } catch (_) {
+    return null;
+  }
+}
+
 function getAccountsFromEnv() {
   const envValue = (process.env.SGS_TOKENS || '').trim();
   if (!envValue) {
     log('error', `请配置环境变量 ${ENV_NAME}`);
-    log('info', `格式: 备注+++token+++clientId`);
+    log('info', '格式: token 或 备注+++token+++clientId');
     process.exit(1);
   }
   const lines = envValue.split('\n').map(l => l.trim()).filter(Boolean);
   const accounts = lines.map(line => {
     const parts = line.split('+++');
+    // 兼容单账号只填 token：没有 +++ 时整行就是 token，备注用默认名
+    const hasName = parts.length >= 2;
+    const name = (hasName ? parts[0] : '').trim() || '默认账号';
+    const token = normalizeToken(hasName ? parts[1] : parts[0]);
+    const header = decodeJwtHeader(token);
+    const mode = header && header.alg === 'RS256' ? 'app' : 'mini';
     return {
-      name: parts[0] || '未知账号',
-      token: parts[1] || '',
-      clientId: parts[2] || DEFAULT_CLIENT_ID,
-      appToken: (parts[3] || '').trim()   // 可选：答题页用的 APP 端 token
+      name,
+      token,
+      clientId: (parts[2] || '').trim() || DEFAULT_CLIENT_ID,
+      // 第 4 段可选：APP 模式没填就直接复用第 2 段（那一枚本来就是 APP token）
+      appToken: (parts[3] || '').trim() || (mode === 'app' ? token : ''),
+      mode
     };
   }).filter(a => a.token);
   if (accounts.length === 0) { log('error', '未找到有效账号配置'); process.exit(1); }
@@ -192,7 +295,21 @@ function getAccountsFromEnv() {
 
 // ========= 请求实例生成 =========
 function createRequestInstance(account) {
-  const commonHeaders = {
+  const isApp = account.mode === 'app';
+
+  // APP 模式：原生安卓头，不能带 client-Id / xweb_xhr / Referer / App-System: weixin
+  const appHeaders = {
+    'Authorization': `Bearer ${account.token}`,
+    'User-Agent': 'okhttp/4.12.0',
+    'App-System': 'android',
+    'App-Version': CONFIG.APP_MODE.VERSION,
+    'AppVersion-Code': CONFIG.APP_MODE.VERSION_CODE,
+    'platform': 'android',
+    'Content-Type': 'application/json',
+    'Accept': 'application/json'
+  };
+
+  const commonHeaders = isApp ? appHeaders : {
     'Authorization': `Bearer ${account.token}`,
     'AppVersion-Code': '720',
     'xweb_xhr': '1',
@@ -210,7 +327,7 @@ function createRequestInstance(account) {
   const apiXh = axios.create({
     baseURL: CONFIG.BASE_URL,
     timeout: CONFIG.REQUEST_TIMEOUT,
-    headers: { ...commonHeaders, 'App-Code': CONFIG.APP_CODE }
+    headers: isApp ? commonHeaders : { ...commonHeaders, 'App-Code': CONFIG.APP_CODE }
   });
 
   const forum = axios.create({
@@ -219,15 +336,22 @@ function createRequestInstance(account) {
     headers: commonHeaders
   });
 
+  // 活动服务（APP 的签到/抽签在这里），只有 APP 模式会用到
+  const act = axios.create({
+    baseURL: CONFIG.APP_MODE.ACT_URL,
+    timeout: CONFIG.REQUEST_TIMEOUT,
+    headers: commonHeaders
+  });
+
   // 简单拦截器：把非 2xx 当作错误抛出（方便 retry）
-  [apiXh, forum].forEach(inst => {
+  [apiXh, forum, act].forEach(inst => {
     inst.interceptors.response.use(
       r => r,
       e => { throw (e.response ? new Error(JSON.stringify({ status: e.response.status, data: e.response.data })) : e); }
     );
   });
 
-  return { apiXh, forum };
+  return { apiXh, forum, act };
 }
 
 // 答题相关的接口（含答题页 SSR）只认 APP 端 token，这里单独建一个实例
@@ -265,6 +389,15 @@ async function requestWithRetry(inst, method, url, data = null, opts = {}) {
 
 // ========= 签到与用户信息 =========
 async function getUserInfo(forumInstance, account) {
+  // APP 模式没有"我的资料"接口（/user/generalInfo 要 generalId，/user/level/list 是空的），
+  // 用户身份直接从 token 里取，咸豆余额看签到返回的 coinBalance
+  if (account.mode === 'app') {
+    const payload = decodeJwtPayload(account.token) || {};
+    const uid = payload.userId || payload.sub || '-';
+    const expText = payload.exp ? new Date(payload.exp * 1000).toLocaleString('zh-CN') : '-';
+    log('success', `用户ID: ${uid}（APP token，有效期至 ${expText}）`, account.name);
+    return { id: uid, nick_name: String(uid), appMode: true };
+  }
   try {
     log('info', '获取用户信息...', account.name);
     const res = await requestWithRetry(forumInstance, 'get', '/api/profile');
@@ -280,7 +413,32 @@ async function getUserInfo(forumInstance, account) {
   }
 }
 
-async function doSignIn(forumInstance, account) {
+async function doSignIn(forumInstance, account, actInstance) {
+  // APP 模式：走活动服务的抽签签到，和 APP 里点"签到"是同一条链路
+  if (account.mode === 'app') {
+    try {
+      log('info', '执行签到（APP 通道）...', account.name);
+      const res = await requestWithRetry(actInstance, 'post', CONFIG.APP_MODE.SIGNIN_LOTTERY, {});
+      const body = normalizeH5Body(res.data) || {};
+      const data = body.data || {};
+      if (body.code === 1000) {
+        const reward = Number(data.rewardCoin || 0);
+        log('success', `签到成功，获得 ${reward} 咸豆（余额 ${data.coinBalance ?? '-'}，本月第 ${data.signNo ?? '-'} 次${data.lotteryTypeName ? `，抽到${data.lotteryTypeName}` : ''}）`, account.name);
+        return { success: true, reward, already: false, coinBalance: data.coinBalance };
+      }
+      if (body.code === 1001 && /已签到/.test(String(body.message || ''))) {
+        const home = await requestWithRetry(actInstance, 'get', CONFIG.APP_MODE.SIGNIN_HOME).catch(() => null);
+        const hd = (home && home.data && home.data.data) || {};
+        log('success', `今日已签到（本月已签 ${hd.monthSigned ?? '-'} 天）`, account.name);
+        return { success: true, reward: 0, already: true, coinBalance: hd.coinBalance };
+      }
+      log('info', `签到未成功: ${body.message || '未知原因'}`, account.name);
+      return { success: false, message: body.message || '签到未成功' };
+    } catch (err) {
+      log('warning', `签到异常: ${err.message}`, account.name);
+      return { success: false, message: err.message };
+    }
+  }
   try {
     log('info', '执行签到...', account.name);
     const res = await requestWithRetry(forumInstance, 'post', '/api/user/signIn', {});
@@ -295,6 +453,53 @@ async function doSignIn(forumInstance, account) {
     return { success: false, message: res.data?.msg || '签到未成功' };
   } catch (err) {
     log('warning', `签到异常: ${err.message}`, account.name);
+    return { success: false, message: err.message };
+  }
+}
+
+// 「活动好礼」的每周/每月累计签到（APP 里签到福利那个 H5 页）
+// 和上面的抽签签到是两套独立的东西：抽签签到走 act 服务 /act/v1/signin/lottery，
+// 这个是 api-xh 的 /user/sign/[home|checkin]，档位奖励跟着 checkin 一起发。
+async function doWelfareSignIn(instance, account) {
+  const gameId = CONFIG.GAME_ID;
+  try {
+    log('info', '执行「活动好礼」累计签到...', account.name);
+    const homeRes = await requestWithRetry(instance, 'get', CONFIG.WELFARE.HOME, { gameId });
+    const home = (homeRes.data && homeRes.data.data) || {};
+    if (home.todaySigned) {
+      const pendingBefore = (home.weekNodes || []).filter(n => n.status === 'TODAY').length
+        + (home.monthNodes || []).filter(n => n.status === 'TODAY').length;
+      log('success', `活动好礼今日已签到（本周累计 ${home.weekDays ?? 0} 天 / 本月累计 ${home.monthDays ?? 0} 天${pendingBefore ? `，有 ${pendingBefore} 个累计奖励待领` : ''}）`, account.name);
+      return { success: true, already: true, weekDays: home.weekDays || 0, monthDays: home.monthDays || 0, pending: pendingBefore };
+    }
+    const res = await requestWithRetry(instance, 'post', `${CONFIG.WELFARE.CHECKIN}?gameId=${gameId}`, { gameId });
+    const body = normalizeH5Body(res.data) || {};
+    const data = body.data || {};
+    if (body.code !== 1000) {
+      log('warning', `活动好礼签到未成功: ${body.message || '未知原因'}`, account.name);
+      return { success: false, message: body.message || '签到未成功' };
+    }
+    const rewards = Array.isArray(data.rewards) ? data.rewards : [];
+    const rewardText = rewards
+      .map(r => {
+        const name = r.name || r.rewardName || r.goodsName || '奖励';
+        const num = r.num ?? r.rewardNum ?? r.amount;
+        return num ? `${name}×${num}` : name;
+      })
+      .join('、');
+    // 以签到后的状态为准：接口即使返回 1000 也可能因为没绑角色而没真正签上
+    const afterRes = await requestWithRetry(instance, 'get', CONFIG.WELFARE.HOME, { gameId }).catch(() => null);
+    const after = (afterRes && afterRes.data && afterRes.data.data) || {};
+    if (!after.todaySigned) {
+      log('warning', `活动好礼签到未生效${data.bindGame === false || data.bindGame === null ? '（需要先绑定游戏账号）' : ''}`, account.name);
+      return { success: false, message: '签到未生效，可能未绑定游戏账号' };
+    }
+    const pending = (after.weekNodes || []).filter(n => n.status === 'TODAY').length
+      + (after.monthNodes || []).filter(n => n.status === 'TODAY').length;
+    log('success', `活动好礼签到成功${rewardText ? `，获得 ${rewardText}` : ''}（本周累计 ${after.weekDays ?? '-'} 天 / 本月累计 ${after.monthDays ?? '-'} 天${pending ? `，还有 ${pending} 个累计奖励待领` : ''}）`, account.name);
+    return { success: true, already: false, rewards, weekDays: after.weekDays, monthDays: after.monthDays, pending };
+  } catch (err) {
+    log('warning', `活动好礼签到异常: ${err.message}`, account.name);
     return { success: false, message: err.message };
   }
 }
@@ -334,6 +539,8 @@ async function getHotPosts(apiXhInstance, account, limit = 10) {
 }
 
 async function getPostDetail(forumInstance, account, postId) {
+  // 论坛详情页只认 HS256，APP 模式没有对应接口，直接跳过（点赞/浏览本身不依赖它）
+  if (account.mode === 'app') return null;
   try {
     const res = await requestWithRetry(forumInstance, 'get', `/api/topics/${postId}`, { include: 'user,label' });
     return res.data && res.data.code === 0 ? res.data : null;
@@ -394,6 +601,12 @@ function analyzeTasks(tasks = []) {
     if ((t.progressStatus ?? -1) >= CONFIG.TASK_STATUS.COMPLETED) result.completed++;
   });
   return result;
+}
+
+// 找每日任务：优先按 taskId，找不到再按描述关键词（taskId 会随版本变化）
+function pickDailyTask(analysis, id, re) {
+  if (!analysis) return null;
+  return analysis.byId[id] || (analysis.daily || []).find(t => re.test(t.desc || '')) || null;
 }
 
 function getNeedExecuteCount(taskInfo) {
@@ -465,7 +678,7 @@ async function executeViewTask(apiXhInstance, forumInstance, account, taskInfo, 
   await sleep(1500);
   const tasks = await getTaskList(apiXhInstance, account);
   const analysis = analyzeTasks(tasks);
-  const viewTask = analysis.byId[CONFIG.KEY_TASKS.VIEW_3];
+  const viewTask = pickDailyTask(analysis, CONFIG.KEY_TASKS.VIEW_3, CONFIG.KEY_TASKS.VIEW_RE);
   if (viewTask) log('info', `浏览任务进度: ${viewTask.progress}/${viewTask.target}`, account.name);
   return { results, done };
 }
@@ -489,6 +702,153 @@ async function executeShareTask(apiXhInstance, account, taskInfo) {
     await sleep(CONFIG.REQUEST_INTERVAL);
   }
   return results;
+}
+
+// ========= 每日发帖（狗屁不通生成器）=========
+// 咸豆任务「每日发表图文帖/视频帖1次」(taskId 3031) 只认真发主贴，回复不算。
+// 发纯文字帖即可：{ title, content, labelId }，注意别带 gameId 等多余字段（会 1018）。
+const BULLSHIT_DATA = {
+  leads: [
+    '我们不得不面对一个非常尴尬的事实，那就是，{}',
+    '所谓{}，关键是{}需要如何写。',
+    '要想清楚，{}，到底是一种怎么样的存在。',
+    '了解清楚{}到底是一种怎么样的存在，是解决一切问题的关键。',
+    '就我个人来说，{}对我的意义，不能不说非常重大。',
+    '{}因何而发生？',
+    '既然如此，{}',
+    '从这个角度来看，{}',
+    '{}的发生，到底需要如何做到，不{}的发生，又会如何产生。',
+    '生活中，若{}出现了，我们就不得不考虑它出现了的事实。'
+  ],
+  tails: [
+    '，到底应该如何实现。',
+    '，发生了会如何，不发生又会如何。',
+    '，我们一般认为，抓住了问题的关键，其他一切则会迎刃而解。',
+    '，这句话语虽然很短，但令我浮想联翩。',
+    '，这不禁令我深思。',
+    '，我希望诸位也能好好地体会这句话。'
+  ],
+  famous: [
+    ['罗曼·罗兰', '世界上只有一种真正的英雄主义，那就是认清生活的真相后依然热爱生活。'],
+    ['王尔德', '爱自己是终身浪漫的开始。'],
+    ['加缪', '在隆冬，我终于知道，我身上有一个不可战胜的夏天。'],
+    ['泰戈尔', '世界以痛吻我，要我报之以歌。'],
+    ['尼采', '每一个不曾起舞的日子，都是对生命的辜负。'],
+    ['鲁迅', '无穷的远方，无数的人们，都和我有关。'],
+    ['莎士比亚', '凡是过往，皆为序章。'],
+    ['海明威', '这个世界如此美好，值得人们为它奋斗。'],
+    ['村上春树', '暴风雨结束后，你不会记得自己是怎样活下来的。'],
+    ['三毛', '心之何如，有似万丈迷津，遥亘千里，其中并无舟子可以渡人。']
+  ]
+};
+
+function pickRandom(list) {
+  return list[Math.floor(Math.random() * list.length)];
+}
+
+function makeDailyPostTitle(date = new Date()) {
+  return `${CONFIG.POST.TITLE_PREFIX}-${date.getFullYear()}年${date.getMonth() + 1}月${date.getDate()}日`;
+}
+
+// 拼一段「狗屁不通」的短文：主题句 + 名言 + 主题句，重复到够长
+function buildBullshitEssay(topic = '水贴') {
+  let pool = [];
+  const nextLead = () => {
+    if (!pool.length) pool = shuffle([...BULLSHIT_DATA.leads]);
+    return pool.pop();
+  };
+  const sentence = () => {
+    const lead = nextLead().replace(/\{\}/g, topic);
+    // 只有以「，」或未结束的句子才补尾巴，避免出现两个句号
+    return /[。？！]$/.test(lead) ? lead : lead.replace(/[，,]$/, '') + pickRandom(BULLSHIT_DATA.tails);
+  };
+  const quote = () => {
+    const [author, text] = pickRandom(BULLSHIT_DATA.famous);
+    return `正如${author}所说，${text}`;
+  };
+  const paragraph = () => {
+    const lines = [sentence(), Math.random() < 0.45 ? quote() : sentence(), sentence()];
+    return lines.join('');
+  };
+
+  let content = '';
+  for (let i = 0; i < 3; i++) content += (i ? '\n\n' : '') + paragraph();
+  while (content.length < CONFIG.POST.MIN_CHARS) content += '\n\n' + paragraph();
+  return content;
+}
+
+function readJsonCache(file) {
+  try { return JSON.parse(fs.readFileSync(file, 'utf8')) || {}; } catch (_) { return {}; }
+}
+
+function writeJsonCache(file, data) {
+  try { fs.writeFileSync(file, JSON.stringify(data, null, 2), 'utf8'); } catch (_) { /* 忽略写入失败 */ }
+}
+
+async function executePostTask(apiXhInstance, account, taskInfo) {
+  const result = { ok: false, message: '', title: '', code: null, progress: '' };
+  if (!CONFIG.POST.ENABLED) { result.message = '已关闭（SGS_POST=0）'; return result; }
+  if (account.mode !== 'app') {
+    result.message = '需要 APP 端 token，小程序模式没有发帖权限';
+    return result;
+  }
+  if (taskInfo && taskInfo.status >= CONFIG.TASK_STATUS.COMPLETED) {
+    result.ok = true;
+    result.message = '今日已发过（任务已完成）';
+    return result;
+  }
+
+  const today = new Date().toISOString().slice(0, 10);
+  const cache = readJsonCache(CONFIG.POST.CACHE_FILE);
+  if (CONFIG.POST.ONCE_PER_DAY && cache[account.name] === today) {
+    result.ok = true;
+    result.message = '今日已发过（本地记录）';
+    return result;
+  }
+
+  const title = makeDailyPostTitle();
+  const content = buildBullshitEssay();
+  result.title = title;
+  log('info', `执行发帖任务：《${title}》 ${content.length} 字，板块 ${CONFIG.POST.LABEL_NAME}`, account.name);
+
+  try {
+    const res = await requestWithRetry(apiXhInstance, 'post', CONFIG.POST.SEND_PATH, {
+      title,
+      content,
+      labelId: CONFIG.POST.LABEL_ID
+    });
+    const code = res.data?.code;
+    result.code = code;
+    if (code === 1000) {
+      result.ok = true;
+      result.message = '发布成功';
+      cache[account.name] = today;
+      writeJsonCache(CONFIG.POST.CACHE_FILE, cache);
+      log('success', `发帖成功：《${title}》`, account.name);
+    } else if (code === 1023) {
+      // 等级/时段限流：多半是今天已经发过。不写本地缓存，留待下次运行再试（任务状态才是准的）
+      result.message = res.data?.message || '发帖数量已达上限';
+      log('info', `发帖跳过：${result.message}`, account.name);
+    } else {
+      result.message = res.data?.message || `接口返回 code ${code}`;
+      log('warning', `发帖失败：${result.message}`, account.name);
+    }
+  } catch (err) {
+    result.message = err.message;
+    log('warning', `发帖异常：${err.message}`, account.name);
+  }
+
+  // 复查任务进度（服务端有延迟，拿不到就下次运行再看）
+  try {
+    await sleep(1500);
+    const analysis = analyzeTasks(await getTaskList(apiXhInstance, account));
+    const task = pickDailyTask(analysis, CONFIG.KEY_TASKS.POST_1, CONFIG.KEY_TASKS.POST_RE);
+    if (task) {
+      result.progress = `${task.progress}/${task.target}`;
+      log('info', `发帖任务进度：${result.progress}`, account.name);
+    }
+  } catch (_) { /* 忽略复查失败 */ }
+  return result;
 }
 
 async function claimAllRewards(apiXhInstance, account, tasks = []) {
@@ -826,6 +1186,11 @@ function writeCommentCache(postId) {
 async function postDailyComment(forumInstance, account, postIds = []) {
   const result = { ok: false, postId: null, text: CONFIG.COMMENT.TEXT, message: '' };
   if (!CONFIG.COMMENT.ENABLED) return result;
+  if (account.mode === 'app') {
+    result.message = 'APP 模式无论坛评论接口，已跳过';
+    log('info', 'APP 模式跳过每日评论（评论走论坛 HS256 鉴权）', account.name);
+    return result;
+  }
   if (!postIds.length) { result.message = '没有可用帖子'; return result; }
 
   const today = new Date().toISOString().slice(0, 10);
@@ -1005,8 +1370,8 @@ async function runGuildTask(apiXhInstance, account) {
 async function topUpDailyTasks(apiXhInstance, forumInstance, account, postIds = []) {
   const analysis = analyzeTasks(await getTaskList(apiXhInstance, account));
   const extra = [];
-  const likeTask = analysis.byId[CONFIG.KEY_TASKS.LIKE_10];
-  const viewTask = analysis.byId[CONFIG.KEY_TASKS.VIEW_3];
+  const likeTask = pickDailyTask(analysis, CONFIG.KEY_TASKS.LIKE_10, CONFIG.KEY_TASKS.LIKE_RE);
+  const viewTask = pickDailyTask(analysis, CONFIG.KEY_TASKS.VIEW_3, CONFIG.KEY_TASKS.VIEW_RE);
 
   if (getNeedExecuteCount(likeTask) > 0 && postIds.length) {
     log('info', `点赞任务未完成（${likeTask.progress}/${likeTask.target}），补跑`, account.name);
@@ -1109,18 +1474,204 @@ async function runCoinTask(apiXhInstance, account) {
   return result;
 }
 
+// ========= 喵喵代理人（蒸蒸茶馆 → 来养猫!）· 派遣 =========
+// 状态：idle（可派遣）→ out（游历中 dispatching=true）→ 结束后 rewardPending=true
+// 每日按「故事数」限次：1/3/6/12 小时 = 1/2/3/4 个故事，上限 4 个；派遣同时消耗积分。
+async function getPetStatus(actInstance, account) {
+  const res = await requestWithRetry(actInstance, 'post', CONFIG.PET.STATUS_PATH, {});
+  const body = normalizeH5Body(res.data);
+  if (!body || !isH5Ok(body)) throw new Error((body && (body.message || body.msg)) || '派遣状态获取失败');
+  return body.data || {};
+}
+
+async function getPetPoints(actInstance, account) {
+  try {
+    const res = await requestWithRetry(actInstance, 'get', CONFIG.PET.POINTS_PATH);
+    const body = normalizeH5Body(res.data);
+    return isH5Ok(body) ? Number((body.data || {}).balance || 0) : 0;
+  } catch (err) {
+    log('warning', `喵喵代理人：积分获取失败 ${err.message}`, account.name);
+    return 0;
+  }
+}
+
+// 挑最多 3 件食物：品质高的优先，同品质先带数量少的（把多的留到下次）
+async function pickPetFoods(actInstance, account) {
+  try {
+    const res = await requestWithRetry(actInstance, 'get', CONFIG.PET.ITEMS_PATH);
+    const body = normalizeH5Body(res.data);
+    if (!isH5Ok(body)) return [];
+    const order = CONFIG.PET.LEVEL_ORDER;
+    return (body.data || [])
+      .filter(x => x && x.type === 'food' && Number(x.quantity) > 0)
+      .sort((a, b) => (order[b.level] || 0) - (order[a.level] || 0) || Number(a.quantity) - Number(b.quantity))
+      .slice(0, CONFIG.PET.CARRY_MAX)
+      .map(x => x.itemId);
+  } catch (err) {
+    log('warning', `喵喵代理人：食物获取失败 ${err.message}`, account.name);
+    return [];
+  }
+}
+
+function formatDuration(seconds) {
+  const totalMin = Math.max(0, Math.round((Number(seconds) || 0) / 60));
+  const h = Math.floor(totalMin / 60);
+  const m = totalMin % 60;
+  return h ? `${h} 小时${m ? ` ${m} 分` : ''}` : `${m} 分`;
+}
+
+async function claimPetReward(actInstance, account) {
+  const res = await requestWithRetry(actInstance, 'post', CONFIG.PET.CLAIM_PATH, {});
+  const body = normalizeH5Body(res.data);
+  if (!isH5Ok(body)) return { claimed: false, message: (body && (body.message || body.msg)) || '领取失败' };
+  const data = body.data || {};
+  const items = Array.isArray(data.rewardItems) ? data.rewardItems : [];
+  const names = items.map(i => `${i.name || i.itemName || '道具'}x${i.quantity || i.count || 1}`);
+  if (Number(data.rewardCoin) > 0) names.push(`${data.rewardCoin} 积分`);
+  return { claimed: true, message: names.length ? `+${names.join('、')}` : '已领取' };
+}
+
+async function getCatFoodBalance(actInstance, account) {
+  const res = await requestWithRetry(actInstance, 'get', CONFIG.PET.FOOD_PATH);
+  const body = normalizeH5Body(res.data);
+  if (!isH5Ok(body)) return 0;
+  return Math.max(0, Number((body.data || {}).balance || 0));
+}
+
+async function getPetDimensions(actInstance, account) {
+  try {
+    const res = await requestWithRetry(actInstance, 'get', CONFIG.PET.DIM_PATH);
+    const body = normalizeH5Body(res.data);
+    return isH5Ok(body) ? (body.data || {}) : {};
+  } catch (err) {
+    return {};
+  }
+}
+
+// 每天 5 只猫粮，喂给当前数值最低的一维，避免偏科
+async function feedCatFood(actInstance, account) {
+  const balance = await getCatFoodBalance(actInstance, account);
+  if (balance <= 0) return { fed: 0, message: '今日猫粮已喂完' };
+  const dims = await getPetDimensions(actInstance, account);
+  const dimension = CONFIG.PET.DIMENSIONS.reduce(
+    (best, key) => (Number(dims[best] || 0) <= Number(dims[key] || 0) ? best : key),
+    CONFIG.PET.DIMENSIONS[0]
+  );
+  const res = await requestWithRetry(actInstance, 'post', CONFIG.PET.FEED_PATH, {
+    dimension,
+    quantity: balance
+  });
+  const body = normalizeH5Body(res.data);
+  if (!isH5Ok(body)) return { fed: 0, message: (body && (body.message || body.msg)) || '喂食失败' };
+  const name = CONFIG.PET.DIM_NAMES[dimension] || dimension;
+  return { fed: balance, dimension, message: `喂食 ${balance} 只猫粮（${name} +${balance}）` };
+}
+
+async function executePetTask(actInstance, account) {
+  const result = { ok: false, dispatched: false, hours: 0, cost: 0, returnTime: '', claimed: '', fed: 0, fedMessage: '', message: '' };
+  if (!CONFIG.PET.ENABLED) { result.message = '已关闭（SGS_PET=0）'; return result; }
+  if (account.mode !== 'app') { result.message = '仅 APP 模式可用'; return result; }
+
+  try {
+    // ⓪ 先喂猫：每日 5 只猫粮，全部喂给当前最低的一维
+    const feed = await feedCatFood(actInstance, account);
+    if (feed.fed > 0) {
+      result.fed = feed.fed;
+      result.fedMessage = feed.message;
+      log('success', `喵喵代理人：${feed.message}`, account.name);
+      await sleep(800);
+    } else if (feed.message) {
+      log('info', `喵喵代理人：${feed.message}`, account.name);
+    }
+
+    let status = await getPetStatus(actInstance, account);
+
+    // ① 派遣结束待领奖（小猫右边那个奖励，领完就消失）
+    const finished = Boolean(status.rewardPending) ||
+      (status.missionStatus && status.missionStatus !== 'idle' && !status.dispatching);
+    if (finished) {
+      const claim = await claimPetReward(actInstance, account);
+      if (claim.claimed) {
+        result.claimed = claim.message;
+        log('success', `喵喵代理人：领取派遣奖励 ${claim.message}`, account.name);
+        await sleep(800);
+        status = await getPetStatus(actInstance, account);
+      } else {
+        log('info', `喵喵代理人：暂无派遣奖励可领（${claim.message}）`, account.name);
+      }
+    }
+
+    // ② 还在游历：这轮没法再派
+    if (status.dispatching) {
+      result.ok = true;
+      result.message = `派遣中，剩余 ${formatDuration(status.remainingDuration)}`;
+      log('info', `喵喵代理人：${result.message}`, account.name);
+      return result;
+    }
+
+    // ③ 时长从大到小挑一个塞得下的
+    const points = await getPetPoints(actInstance, account);
+    const durations = (status.durations || [])
+      .filter(d => d && d.selectable !== false)
+      .sort((a, b) => Number(b.hours) - Number(a.hours));
+    const remainingStories = Number(status.remainingStoryCount ?? status.dailyStoryLimit ?? 0);
+    const pick = durations.find(d => Number(d.storyCount) <= remainingStories && Number(d.pointsCost) <= points);
+    if (!pick) {
+      result.ok = true;
+      result.message = remainingStories <= 0
+        ? '今日派遣次数已用完'
+        : `积分不足（${points}），今日还剩 ${remainingStories} 个故事`;
+      log('info', `喵喵代理人：${result.message}`, account.name);
+      return result;
+    }
+
+    // ④ 带上食物派出
+    const carriedItemIds = await pickPetFoods(actInstance, account);
+    const res = await requestWithRetry(actInstance, 'post', CONFIG.PET.DISPATCH_PATH, {
+      duration: Number(pick.hours),
+      carriedItemIds
+    });
+    const body = normalizeH5Body(res.data);
+    if (!isH5Ok(body)) {
+      result.message = (body && (body.message || body.msg)) || '派遣失败';
+      log('warning', `喵喵代理人：派遣失败 ${result.message}`, account.name);
+      return result;
+    }
+
+    const data = body.data || {};
+    result.ok = true;
+    result.dispatched = true;
+    result.hours = Number(data.duration || pick.hours);
+    result.cost = Number(data.pointsCost || pick.pointsCost || 0);
+    result.returnTime = data.returnTime || '';
+    result.message = `派出 ${result.hours} 小时${result.returnTime ? `，${result.returnTime} 返回` : ''}${carriedItemIds.length ? `，携带 ${carriedItemIds.length} 件食物` : ''}`;
+    log('success', `喵喵代理人：${result.message}（-${result.cost} 积分）`, account.name);
+    return result;
+  } catch (err) {
+    result.message = err.message;
+    log('warning', `喵喵代理人异常: ${err.message}`, account.name);
+    return result;
+  }
+}
+
 // ========= 单账号处理主流程 =========
 async function processAccount(account) {
-  const result = { name: account.name, signIn: { success: false, reward: 0 }, userInfo: null, tasks: { total: 0, completed: 0 }, dailyResults: [], rewards: { claimed: 0 } };
+  const result = { name: account.name, signIn: { success: false, reward: 0 }, welfare: { success: false }, userInfo: null, tasks: { total: 0, completed: 0 }, dailyResults: [], rewards: { claimed: 0 } };
   log('info', `\n======= 处理账号: ${account.name} =======`, account.name);
   try {
-    const { apiXh, forum } = createRequestInstance(account);
+    const { apiXh, forum, act } = createRequestInstance(account);
+    log('info', `鉴权模式: ${account.mode === 'app' ? 'APP（安卓原生头）' : '小程序（weixin 头）'}`, account.name);
     // 用户信息
     result.userInfo = await getUserInfo(forum, account);
     await sleep(400);
     // 签到
-    result.signIn = await doSignIn(forum, account);
+    result.signIn = await doSignIn(forum, account, act);
     await sleep(400);
+    // 活动好礼（每周/每月累计签到 + 累计奖励）：H5 接口，只认 APP token
+    if (account.mode === 'app') {
+      result.welfare = await doWelfareSignIn(createAppInstance(account), account);
+      await sleep(400);
+    }
     // 任务列表
     const tasks = await getTaskList(apiXh, account);
     const taskAnalysis = analyzeTasks(tasks);
@@ -1132,9 +1683,9 @@ async function processAccount(account) {
       log('warning', '帖子数量不足，跳过部分任务', account.name);
     }
     // 每日任务执行
-    const likeTask = taskAnalysis.byId[CONFIG.KEY_TASKS.LIKE_10];
-    const viewTask = taskAnalysis.byId[CONFIG.KEY_TASKS.VIEW_3];
-    const shareTask = taskAnalysis.byId[CONFIG.KEY_TASKS.SHARE_1];
+    const likeTask = pickDailyTask(taskAnalysis, CONFIG.KEY_TASKS.LIKE_10, CONFIG.KEY_TASKS.LIKE_RE);
+    const viewTask = pickDailyTask(taskAnalysis, CONFIG.KEY_TASKS.VIEW_3, CONFIG.KEY_TASKS.VIEW_RE);
+    const shareTask = pickDailyTask(taskAnalysis, CONFIG.KEY_TASKS.SHARE_1, CONFIG.KEY_TASKS.SHARE_RE);
 
     // ① 先发一条每日评论（首页帖子下，每天一次）
     result.comment = await postDailyComment(forum, account, postIds);
@@ -1149,6 +1700,11 @@ async function processAccount(account) {
     if (shareTask) {
       result.dailyResults.push(...await executeShareTask(apiXh, account, shareTask));
     }
+
+    // 每日发帖（咸豆「每日发表图文帖/视频帖1次」）：只有 APP 模式能发，一天一帖
+    await sleep(800);
+    const postTask = pickDailyTask(taskAnalysis, CONFIG.KEY_TASKS.POST_1, CONFIG.KEY_TASKS.POST_RE);
+    result.post = await executePostTask(apiXh, account, postTask);
 
     // 答题英雄（笔墨演武）：有 APP token 就走 APP 通道（答题页只认它）
     await sleep(500);
@@ -1181,6 +1737,10 @@ async function processAccount(account) {
     await sleep(500);
     result.coin = await runCoinTask(apiXh, account);
 
+    // 喵喵代理人派遣：必须排在每日赚币之后（前三个任务给的食物正是派遣要带的）
+    await sleep(500);
+    result.pet = await executePetTask(act, account);
+
     log('success', `处理完成，${result.signIn.reward > 0 ? `签到成功 +${result.signIn.reward}豆` : (result.signIn.success ? '今日已签到' : '签到失败')}, 领取 ${claimResult.claimed} 个奖励`, account.name);
   } catch (err) {
     log('error', `处理失败: ${err.message}`, account.name);
@@ -1195,6 +1755,15 @@ function generateSummary(results) {
   results.forEach((r, i) => {
     summary += `👤 账号 ${i + 1}: ${r.name}\n`;
     summary += `  签到: ${r.signIn.success ? (r.signIn.reward > 0 ? `✅ 成功 (+${r.signIn.reward}豆)` : `✅ 今日已签到`) : `❌ 失败`}\n`;
+    if (r.welfare && (r.welfare.success || r.welfare.message)) {
+      const w = r.welfare;
+      if (w.success) {
+        const days = `（本周 ${w.weekDays ?? '-'} 天 / 本月 ${w.monthDays ?? '-'} 天）`;
+        summary += `  活动好礼: ${w.already ? 'ℹ️ 今日已签到' : '✅ 签到成功'}${days}${w.pending ? `，${w.pending} 个累计奖励待领` : ''}\n`;
+      } else {
+        summary += `  活动好礼: ⚠️ ${w.message || '未执行'}\n`;
+      }
+    }
     summary += `  任务完成: ${r.tasks.completed}/${r.tasks.total}\n`;
     summary += `  领取奖励: ${r.rewards.claimed} 个\n`;
     const successCount = (r.dailyResults || []).filter(x => x.includes('✅')).length;
@@ -1218,6 +1787,12 @@ function generateSummary(results) {
       if (c.ok) summary += `  每日评论: ✅ 帖子 ${c.postId} ← 「${c.text}」${c.message === '今天已评论过' ? '（今日已发）' : ''}\n`;
       else summary += `  每日评论: ⚠️ ${c.message || '未执行'}\n`;
     }
+    if (r.post) {
+      const p = r.post;
+      if (p.ok && p.message === '发布成功') summary += `  每日发帖: ✅《${p.title}》已发布${p.progress ? `，任务 ${p.progress}` : ''}\n`;
+      else if (p.ok) summary += `  每日发帖: ℹ️ ${p.message}\n`;
+      else summary += `  每日发帖: ⚠️ ${p.message || '未执行'}\n`;
+    }
     if (r.guild) {
       const g = r.guild;
       if (g.claimed) summary += `  公会任务: ✅ 领取 ${g.claimed}/${g.claimable} 个, +${g.points} 积分\n`;
@@ -1227,6 +1802,15 @@ function generateSummary(results) {
       const c = r.coin;
       if (c.claimed) summary += `  每日赚币: ✅ 领取 ${c.claimed}/${c.claimable} 个, +${c.coin} 社区币\n`;
       else summary += `  每日赚币: ${c.message || '无待领取'}\n`;
+    }
+    if (r.pet) {
+      const p = r.pet;
+      if (p.fed) summary += `  喵喵喂食: ✅ ${p.fedMessage}\n`;
+      if (p.claimed) summary += `  喵喵派遣: ✅ 领取派遣奖励 ${p.claimed}\n`;
+      if (p.dispatched) summary += `  喵喵派遣: ✅ ${p.message}${p.cost ? `（-${p.cost} 积分）` : ''}\n`;
+      if (!p.claimed && !p.dispatched) {
+        summary += p.ok ? `  喵喵派遣: ℹ️ ${p.message}\n` : `  喵喵派遣: ⚠️ ${p.message || '未执行'}\n`;
+      }
     }
     if (r.heat) {
       const h = r.heat;
@@ -1268,4 +1852,4 @@ if (require.main === module) {
   main().catch(e => { console.error('❌ 脚本执行失败:', e); process.exit(1); });
 }
 
-module.exports = { main, _internal: { extractQuizQuestions, normalizeH5Body, decryptH5Payload, postDailyComment, runGuildTask, runCoinTask, runHeatTask, runQuizTask, checkAppToken } };
+module.exports = { main, _internal: { CONFIG, createRequestInstance, createAppInstance, getAccountsFromEnv, extractQuizQuestions, normalizeH5Body, decryptH5Payload, postDailyComment, runGuildTask, runCoinTask, runHeatTask, runQuizTask, checkAppToken, buildBullshitEssay, makeDailyPostTitle, executePostTask, executePetTask, getPetStatus, feedCatFood, doWelfareSignIn } };

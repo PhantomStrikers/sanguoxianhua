@@ -1,14 +1,19 @@
-﻿<#
+<#
   从 MuMu 模拟器里的三国咸话 APP 取「答题用的 APP token」
 
   用法（在仓库根目录执行）：
     powershell -ExecutionPolicy Bypass -File tools/get-app-token.ps1
     powershell -ExecutionPolicy Bypass -File tools/get-app-token.ps1 -Adb "C:\Program Files\Netease\MuMu\nx_main\adb.exe" -Port 16384
 
-  取到后，把它拼到 GitHub Secret `SGS_TOKENS` 的第 4 段：
-    备注+++小程序token+++clientId+++这儿放APP token
+  取到后有两种填法（sanguosha.js 会按 JWT 里的 alg 自动识别，不用改开关）：
+    ① 只有模拟器 token（小程序 token 取不到了）：
+         备注+++这儿放APP token
+       脚本会用原生安卓头跑 api-xh + 活动签到，跳过论坛专属功能
+    ② 还留着小程序 token：
+         备注+++小程序token+++clientId+++这儿放APP token
+       第 4 段专门给答题用
 
-  注意：这个 token 有效期约 48 小时，过期后答题会提示"APP token 已过期"，
+  注意：有效期以脚本最后打印的为准（一般 2~3 周），过期后接口会 401，
   重新跑一次本脚本更新 Secret 即可。
 #>
 param(
@@ -70,5 +75,6 @@ Write-Host ""
 Write-Host ("过期时间: {0}（剩余约 {1:N1} 小时）" -f $exp.ToString("yyyy-MM-dd HH:mm:ss"), $left.TotalHours)
 if ($left.TotalHours -lt 6) { Write-Host "⚠️ 快过期了，请尽快更新 Secret" -ForegroundColor Yellow }
 Write-Host ""
-Write-Host "把它接到 SGS_TOKENS 第 4 段：" -ForegroundColor Cyan
-Write-Host "备注+++小程序token+++clientId+++$token"
+Write-Host "直接可用的 SGS_TOKENS 两种写法：" -ForegroundColor Cyan
+Write-Host "  只要 APP 端:  备注+++$token"
+Write-Host "  带小程序端:   备注+++小程序token+++clientId+++$token"
