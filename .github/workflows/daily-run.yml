@@ -2,7 +2,14 @@ name: Daily Sanguosha Task
 
 on:
   schedule:
-    - cron: '0 4 * * *'
+    # 北京时间（Asia/Shanghai）每天 3、4、5、6 点各跑一次
+    - cron: '11 23 * * *'
+      timezone: 'Asia/Shanghai'
+    - cron: '11 3 * * *'
+      timezone: 'Asia/Shanghai'
+    - cron: '11 4 * * *'
+      timezone: 'Asia/Shanghai'
+    - cron: '11 5 * * *'
       timezone: 'Asia/Shanghai'
   workflow_dispatch:   # 允许手动触发，方便测试
 
@@ -24,4 +31,7 @@ jobs:
       - name: Run sanguosha script
         env:
           SGS_TOKENS: ${{ secrets.SGS_TOKENS }}
-        run: node sanguosha.js          # 请根据实际脚本文件名调整
+          # 评论每天只发一次：只有 3 点那一轮发，避免 4 轮跑出 4 条一样的评论。
+          # 手动触发（workflow_dispatch）时 github.event.schedule 为空，也按"发"处理。
+          SGS_COMMENT: ${{ (github.event.schedule == '0 3 * * *' || github.event_name == 'workflow_dispatch') && '1' || '0' }}
+        run: node sanguosha.js          # 如果脚本文件名不同，请自行调整
