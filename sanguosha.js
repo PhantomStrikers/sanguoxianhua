@@ -177,12 +177,42 @@ const CONFIG = {
     ITEMS_PATH: '/act/v1/pet/cabinet/items',        // 橱窗道具（type=food 可携带）
     POINTS_PATH: '/act/v1/pet/points/balance',      // 派遣消耗的积分
     FOOD_PATH: '/act/v1/pet/cat-food/balance',      // 每日猫粮余额（5 只，次日清零）
-    FEED_PATH: '/act/v1/pet/cat-food/feed',         // POST { dimension, quantity } 喂食
+    FEED_PATH: '/act/v1/pet/cat-food/feed',         // POST { dimension, quantity } 喂食（1 只猫粮 +1 点）
     DIM_PATH: '/act/v1/pet/five-dimensions/info',   // 五维属性（喂食加对应维度）
-    DIMENSIONS: ['intellect', 'wealth', 'charm', 'power'],   // 喂食可选维度（affinity 靠每日互动）
+    // 注意：'wealth'（财富）服务端会返回“该维度不支持喵粮喂养”，已从候选里移除，
+    // 避免每天先撞一次异常请求；'affinity'（亲密）靠每日互动，也不在喂食候选里。
+    DIMENSIONS: ['intellect', 'charm', 'power'],
     DIM_NAMES: { intellect: '智慧', wealth: '财富', charm: '魅力', power: '武力' },
     CARRY_MAX: 3,                                   // 一次最多带 3 件食物
     LEVEL_ORDER: { S: 4, A: 3, B: 2, C: 1 }         // 食物品质，高的优先带
+  },
+
+  // ===== 咸鱼百市（鱼塘）每日自产碎片 =====
+  // 「首页-签到福利-咸鱼百市」打开的鱼塘页：GET selfProduce 一次即领当天自产碎片，
+  // 重复调用返回 data:null（天然幂等）。冒泡值奖励要求鱼塘收集度 ≥ codexThreshold（30%），
+  // 未达到时返回 1001「暂无可领取的每日冒泡值」，属正常，静默跳过。
+  FISH: {
+    ENABLED: (process.env.SGS_FISH ?? '1') !== '0',
+    SELF_PRODUCE_PATH: '/user/fishPond/selfProduce',   // GET ?gameId=2 领取当天自产碎片
+    BUBBLE_PATH: '/user/fishPond/claimDailyBubbleValue', // POST {gameId,pondId} 领冒泡值
+    POND_ID: 1,
+    GAME_ID: 2
+  },
+
+  // ===== 签到福利 · 兑换中心（咸豆商城）=====
+  // 礼盒会轮换（元旦礼盒 → 春节礼盒…），名字不固定，但始终是每日兑换区的第一件、价格 800。
+  // 所以按「价格 800 + 每日限兑」匹配（接口顺序即页面顺序，取第一件），名称只作兜底。
+  // 兑换成功会发游戏内邮件。
+  SHOP: {
+    ENABLED: (process.env.SGS_SHOP ?? '1') !== '0',
+    LIST_PATH: '/card/shop/list',   // GET ?channelId=2&gameId=2&exchangeType=3
+    BUY_PATH: '/card/shop/buy',     // POST {goodId,gameId,num}
+    COINS_PATH: '/user/coins',      // GET ?gameId=2 → data.coins
+    CHANNEL_ID: 2,                  // 三国杀移动版（咸豆）
+    EXCHANGE_TYPE: 3,               // 3=每日兑换
+    GOOD_KEYWORD: '礼盒',            // 仅兜底用，正常不依赖名称
+    GOOD_PRICE: 800,
+    GAME_ID: 2
   },
 
   // ===== 签到福利 · 热力奖励（热力横幅）=====
@@ -1572,23 +1602,31 @@ async function getPetDimensions(actInstance, account) {
   }
 }
 
-// 每天 5 只猫粮，喂给当前数值最低的一维，避免偏科
+// 每天 5 只猫粮，喂给当前数值最低的一维（只在服务端支持的维度里选，财富已排除）
 async function feedCatFood(actInstance, account) {
   const balance = await getCatFoodBalance(actInstance, account);
   if (balance <= 0) return { fed: 0, message: '今日猫粮已喂完' };
   const dims = await getPetDimensions(actInstance, account);
-  const dimension = CONFIG.PET.DIMENSIONS.reduce(
-    (best, key) => (Number(dims[best] || 0) <= Number(dims[key] || 0) ? best : key),
-    CONFIG.PET.DIMENSIONS[0]
+  const candidates = [...CONFIG.PET.DIMENSIONS].sort(
+    (a, b) => Number(dims[a] || 0) - Number(dims[b] || 0)
   );
-  const res = await requestWithRetry(actInstance, 'post', CONFIG.PET.FEED_PATH, {
-    dimension,
-    quantity: balance
-  });
-  const body = normalizeH5Body(res.data);
-  if (!isH5Ok(body)) return { fed: 0, message: (body && (body.message || body.msg)) || '喂食失败' };
-  const name = CONFIG.PET.DIM_NAMES[dimension] || dimension;
-  return { fed: balance, dimension, message: `喂食 ${balance} 只猫粮（${name} +${balance}）` };
+  let lastMessage = '';
+  for (const dimension of candidates) {
+    const res = await requestWithRetry(actInstance, 'post', CONFIG.PET.FEED_PATH, {
+      dimension,
+      quantity: balance
+    });
+    const body = normalizeH5Body(res.data);
+    if (isH5Ok(body)) {
+      const name = CONFIG.PET.DIM_NAMES[dimension] || dimension;
+      return { fed: balance, dimension, message: `喂食 ${balance} 只猫粮（${name} +${balance}）` };
+    }
+    lastMessage = (body && (body.message || body.msg)) || '喂食失败';
+    // 兜底：万一以后某个维度也被服务端禁用，换下一个维度再试一次
+    if (!/不支持.*喂养/.test(lastMessage)) break;
+    await sleep(400);
+  }
+  return { fed: 0, message: lastMessage };
 }
 
 async function executePetTask(actInstance, account) {
@@ -1679,6 +1717,120 @@ async function executePetTask(actInstance, account) {
 }
 
 // ========= 单账号处理主流程 =========
+// ========= 咸鱼百市（鱼塘）每日自产碎片 =========
+// GET selfProduce 本身就是「领取」动作：data 是本次产出的碎片，已领过则为 null。
+async function runFishPondTask(apiXhInstance, account) {
+  const out = { ok: false, claimed: 0, message: '' };
+  if (!CONFIG.FISH.ENABLED) { out.ok = true; out.message = '已关闭'; return out; }
+  try {
+    log('info', '咸鱼百市：领取每日自产碎片...', account.name);
+    const res = await requestWithRetry(apiXhInstance, 'get', CONFIG.FISH.SELF_PRODUCE_PATH, { gameId: CONFIG.FISH.GAME_ID });
+    const body = res.data || {};
+    if (body.code === 1000 && Array.isArray(body.data) && body.data.length) {
+      out.ok = true;
+      out.claimed = body.data.reduce((n, x) => n + (Number(x.addShardNum) || 0), 0);
+      const detail = body.data.map(x => `${x.fishName || '鱼'} +${x.addShardNum || 0}`).join('、');
+      out.message = `领到 ${detail}`;
+      log('success', `咸鱼百市: ${out.message}`, account.name);
+    } else if (/已领取|已领过/.test(String(body.message || ''))) {
+      out.ok = true;
+      out.message = body.message;
+      log('info', `咸鱼百市: ${out.message}`, account.name);
+    } else if (body.code !== 1000) {
+      out.message = body.message || `接口返回 ${body.code}`;
+      log('warning', `咸鱼百市: ${out.message}`, account.name);
+      return out;
+    } else {
+      out.ok = true;
+      out.message = '今日没有可领取的自产碎片';
+      log('info', `咸鱼百市: ${out.message}`, account.name);
+    }
+    // 冒泡值：收集度达到阈值才有，未达到返回 1001，属正常，不算失败
+    await sleep(400);
+    try {
+      const bubbleRes = await requestWithRetry(apiXhInstance, 'post', CONFIG.FISH.BUBBLE_PATH, { gameId: CONFIG.FISH.GAME_ID, pondId: CONFIG.FISH.POND_ID });
+      const bb = bubbleRes.data || {};
+      if (bb.code === 1000 && Number(bb.data) > 0) {
+        out.bubble = Number(bb.data);
+        log('success', `咸鱼百市: 领取冒泡值 +${out.bubble}`, account.name);
+      }
+    } catch (e) { /* 冒泡值是附加项，失败不影响碎片结果 */ }
+  } catch (err) {
+    out.message = err.message;
+    log('warning', `咸鱼百市失败: ${err.message}`, account.name);
+  }
+  return out;
+}
+
+// ========= 兑换中心（咸豆商城）每日礼盒 =========
+// 每日兑换区第一件是 800 咸豆的礼盒，每天限 1 件；兑换后用 dayNum 判断避免重复。
+async function runShopExchangeTask(apiXhInstance, account) {
+  const out = { ok: false, bought: false, message: '' };
+  if (!CONFIG.SHOP.ENABLED) { out.ok = true; out.message = '已关闭'; return out; }
+  try {
+    log('info', '兑换中心：检查每日礼盒...', account.name);
+    const listRes = await requestWithRetry(apiXhInstance, 'get', CONFIG.SHOP.LIST_PATH, {
+      channelId: CONFIG.SHOP.CHANNEL_ID,
+      gameId: CONFIG.SHOP.GAME_ID,
+      exchangeType: CONFIG.SHOP.EXCHANGE_TYPE
+    });
+    const body = listRes.data || {};
+    const list = Array.isArray(body.data) ? body.data : [];
+    if (body.code !== 1000 || !list.length) {
+      out.message = body.message || '兑换列表为空';
+      log('warning', `兑换中心: ${out.message}`, account.name);
+      return out;
+    }
+    // 礼盒是每日兑换区第一件、固定 800 咸豆、每天限 1；名字会轮换，所以不靠名字匹配。
+    // list 的顺序与页面一致，find 天然取第一件符合「800 + 每日限兑」的商品。
+    const good = list.find(x => Number(x.price) === CONFIG.SHOP.GOOD_PRICE && (Number(x.dayLimitNum) || 0) > 0)
+      || list.find(x => String(x.name || '').includes(CONFIG.SHOP.GOOD_KEYWORD));
+    if (!good) {
+      out.message = `没找到「${CONFIG.SHOP.GOOD_KEYWORD}」商品`;
+      log('warning', `兑换中心: ${out.message}`, account.name);
+      return out;
+    }
+    out.goodName = good.name;
+    const dayLimit = Number(good.dayLimitNum) || 0;
+    const dayNum = Number(good.dayNum) || 0;
+    if (dayLimit > 0 && dayNum >= dayLimit) {
+      out.ok = true;
+      out.message = `今日已兑换 ${good.name}`;
+      log('info', `兑换中心: ${out.message}`, account.name);
+      return out;
+    }
+    const coinRes = await requestWithRetry(apiXhInstance, 'get', CONFIG.SHOP.COINS_PATH, { gameId: CONFIG.SHOP.GAME_ID });
+    const coins = Number((coinRes.data && coinRes.data.data && coinRes.data.data.coins) ?? 0);
+    out.coins = coins;
+    if (coins < Number(good.price)) {
+      out.message = `咸豆不足（${coins}/${good.price}）`;
+      log('warning', `兑换中心: ${out.message}`, account.name);
+      return out;
+    }
+    await sleep(500);
+    const buyRes = await requestWithRetry(apiXhInstance, 'post', CONFIG.SHOP.BUY_PATH, {
+      goodId: good.id,
+      gameId: CONFIG.SHOP.GAME_ID,
+      num: 1
+    });
+    const bb = buyRes.data || {};
+    if (bb.code === 1000) {
+      out.ok = true;
+      out.bought = true;
+      out.price = good.price;
+      out.message = `兑换 ${good.name}，-${good.price} 咸豆`;
+      log('success', `兑换中心: ${out.message}`, account.name);
+    } else {
+      out.message = bb.message || `兑换失败（${bb.code}）`;
+      log('warning', `兑换中心: ${out.message}`, account.name);
+    }
+  } catch (err) {
+    out.message = err.message;
+    log('warning', `兑换中心失败: ${err.message}`, account.name);
+  }
+  return out;
+}
+
 async function processAccount(account) {
   const result = { name: account.name, signIn: { success: false, reward: 0 }, welfare: { success: false }, userInfo: null, tasks: { total: 0, completed: 0 }, dailyResults: [], rewards: { claimed: 0 } };
   log('info', `\n======= 处理账号: ${account.name} =======`, account.name);
@@ -1765,6 +1917,14 @@ async function processAccount(account) {
     await sleep(500);
     result.pet = await executePetTask(act, account);
 
+    // 咸鱼百市：领取每日自产鱼的碎片（首页-签到福利-咸鱼百市）
+    await sleep(500);
+    result.fish = await runFishPondTask(apiXh, account);
+
+    // 兑换中心：每日 800 咸豆礼盒（首页-签到福利-兑换中心）
+    await sleep(500);
+    result.shop = await runShopExchangeTask(apiXh, account);
+
     log('success', `处理完成，${result.signIn.reward > 0 ? `签到成功 +${result.signIn.reward}豆` : (result.signIn.success ? '今日已签到' : '签到失败')}, 领取 ${claimResult.claimed} 个奖励`, account.name);
   } catch (err) {
     log('error', `处理失败: ${err.message}`, account.name);
@@ -1841,6 +2001,19 @@ function generateSummary(results) {
       if (h.claimed) summary += `  热力奖励: ✅ 领取 ${h.claimed}/${h.claimable} 个, +${h.coin} 咸豆（热力 ${h.heatValue}）\n`;
       else summary += `  热力奖励: ${h.message || '无待领取'}（热力 ${h.heatValue}）\n`;
     }
+    if (r.fish) {
+      const f = r.fish;
+      const bubble = f.bubble ? `，冒泡值 +${f.bubble}` : '';
+      if (f.claimed) summary += `  咸鱼百市: ✅ ${f.message}${bubble}\n`;
+      else if (f.ok) summary += `  咸鱼百市: ℹ️ ${f.message}${bubble}\n`;
+      else summary += `  咸鱼百市: ⚠️ ${f.message || '未执行'}\n`;
+    }
+    if (r.shop) {
+      const s = r.shop;
+      if (s.bought) summary += `  兑换中心: ✅ ${s.message}\n`;
+      else if (s.ok) summary += `  兑换中心: ℹ️ ${s.message}\n`;
+      else summary += `  兑换中心: ⚠️ ${s.message || '未执行'}\n`;
+    }
     summary += `\n`;
     if (r.signIn.success) totalSignSuccess++;
   });
@@ -1876,4 +2049,4 @@ if (require.main === module) {
   main().catch(e => { console.error('❌ 脚本执行失败:', e); process.exit(1); });
 }
 
-module.exports = { main, _internal: { CONFIG, createRequestInstance, createAppInstance, getAccountsFromEnv, extractQuizQuestions, normalizeH5Body, decryptH5Payload, postDailyComment, runGuildTask, runCoinTask, runHeatTask, runQuizTask, checkAppToken, buildBullshitEssay, makeDailyPostTitle, executePostTask, executePetTask, getPetStatus, feedCatFood, doWelfareSignIn } };
+module.exports = { main, _internal: { CONFIG, createRequestInstance, createAppInstance, getAccountsFromEnv, extractQuizQuestions, normalizeH5Body, decryptH5Payload, postDailyComment, runGuildTask, runCoinTask, runHeatTask, runQuizTask, checkAppToken, buildBullshitEssay, makeDailyPostTitle, executePostTask, executePetTask, getPetStatus, feedCatFood, doWelfareSignIn, runFishPondTask, runShopExchangeTask } };

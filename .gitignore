@@ -1,7 +1,10 @@
 node_modules/
 .quiz-cache.json
 .comment-cache.json
+.post-cache.json
 .app-token.txt
+tmp_tokens/
+tmp_apk/
 
 # IDE
 .idea/
