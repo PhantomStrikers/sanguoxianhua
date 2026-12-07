@@ -1459,16 +1459,17 @@ async function topUpDailyTasks(apiXhInstance, forumInstance, account, postIds = 
   return extra;
 }
 
-// 领奖：领取后重新拉一次，服务端有延迟时再补一轮
+// 领奖：每日任务和周任务（如 3036 每周战报）都走同一个领奖接口；领取后重新拉一次，服务端有延迟时再补一轮
 async function claimUpdatedRewards(apiXhInstance, account) {
   let claimed = 0, analysis = null;
   for (let round = 1; round <= 2; round++) {
     analysis = analyzeTasks(await getTaskList(apiXhInstance, account));
-    const r = await claimAllRewards(apiXhInstance, account, analysis.daily);
+    // 不能只领 analysis.daily：周任务 taskType=2，之前会被漏掉
+    const r = await claimAllRewards(apiXhInstance, account, Object.values(analysis.byId));
     claimed += r.claimed;
     if (round === 1) await sleep(1500);
   }
-  const remaining = analysis.daily
+  const remaining = Object.values(analysis.byId)
     .filter(t => t.status < CONFIG.TASK_STATUS.COMPLETED)
     .map(t => `${t.desc || t.id} ${t.progress}/${t.target}`);
   return {
