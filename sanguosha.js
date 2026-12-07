@@ -189,6 +189,27 @@ const CONFIG = {
     LEVEL_ORDER: { S: 4, A: 3, B: 2, C: 1 }         // 食物品质，高的优先带
   },
 
+  // ===== 喵喵成就任务（日常/月常）+ 每日「对话」 =====
+  // 「来养猫!」→ 成就页：任务达成后 status=CLAIMABLE，POST task/claim {taskId} 领奖。
+  // 「对话」就是 APP 角色页点「去陪陪她」打开的 H5 里的同一条接口：
+  // POST chat/stream {message}，发一条算一次；日常任务要 3 次，月常累计 100 次。
+  PET_ACHIEVEMENT: {
+    ENABLED: (process.env.SGS_PET_ACH ?? '1') !== '0',
+    TASK_LIST_PATH: '/act/v1/pet/achievement/task/list',   // GET ?gameId=2
+    TASK_CLAIM_PATH: '/act/v1/pet/achievement/task/claim', // POST {taskId}
+    CHAT_STREAM_PATH: '/act/v1/pet/chat/stream',           // POST {message}，SSE 流
+    DAILY_CHAT_TASK_ID: 36,
+    DAILY_CHAT_TARGET: 3,
+    MAX_CHAT_PER_RUN: 4,                                    // 日常 3 条 + 月常缺口补 1 条
+    CHAT_LINES: [
+      '阿侬今天过得怎么样呀？',
+      '今天也要乖乖吃饭、好好睡觉哦～',
+      '陪我聊两句吧，今天有什么新鲜事吗？',
+      '晚上好呀，今天辛苦啦，早点休息～'
+    ],
+    GAME_ID: 2
+  },
+
   // ===== 咸鱼百市（鱼塘）每日自产碎片 =====
   // 「首页-签到福利-咸鱼百市」打开的鱼塘页：GET selfProduce 一次即领当天自产碎片，
   // 重复调用返回 data:null（天然幂等）。冒泡值奖励要求鱼塘收集度 ≥ codexThreshold（30%），
@@ -400,6 +421,27 @@ function createAppInstance(account) {
       'client-Id': '',
       'AppVersion-Code': '',
       'Content-Type': 'application/json'
+    }
+  });
+  inst.interceptors.response.use(
+    r => r,
+    e => { throw (e.response ? new Error(JSON.stringify({ status: e.response.status, data: e.response.data })) : e); }
+  );
+  return inst;
+}
+
+// 喵喵成就/对话是 H5 接口：必须 App-System: h5 + App-Code 1，服务端才认
+function createPetH5Instance(account) {
+  const inst = axios.create({
+    baseURL: CONFIG.APP_MODE.ACT_URL,
+    timeout: CONFIG.REQUEST_TIMEOUT,
+    headers: {
+      'Authorization': `Bearer ${account.appToken || account.token}`,
+      'App-System': 'h5',
+      'App-Code': '1',
+      'App-Version': '5.2.1',
+      'Content-Type': 'application/json',
+      'Accept': 'application/json'
     }
   });
   inst.interceptors.response.use(
@@ -1738,6 +1780,126 @@ async function executePetTask(actInstance, account) {
   }
 }
 
+// ========= 喵喵成就任务（日常/月常）领取 + 每日「对话」 =========
+async function getPetAchievementTasks(h5, account) {
+  const res = await requestWithRetry(h5, 'get', CONFIG.PET_ACHIEVEMENT.TASK_LIST_PATH, {
+    gameId: CONFIG.PET_ACHIEVEMENT.GAME_ID
+  });
+  const body = normalizeH5Body(res.data);
+  if (!isH5Ok(body)) throw new Error((body && (body.message || body.msg)) || '成就任务列表获取失败');
+  return Array.isArray(body.data) ? body.data : [];
+}
+
+// 发一条「对话」：服务端回 SSE（RUN_STARTED / TEXT_MESSAGE_CONTENT / …），读完即计入次数
+async function sendPetChatMessage(h5, account, message) {
+  const res = await h5.post(CONFIG.PET_ACHIEVEMENT.CHAT_STREAM_PATH, { message }, {
+    timeout: 60000,
+    responseType: 'text',
+    headers: { Accept: 'text/event-stream' }
+  });
+  const text = typeof res.data === 'string' ? res.data : JSON.stringify(res.data || '');
+  const trimmed = text.trim();
+  if (trimmed.startsWith('{')) {
+    let body = null;
+    try { body = JSON.parse(trimmed); } catch (_) { body = null; }
+    if (body && body.code && body.code !== 1000) {
+      throw new Error(body.message || body.msg || `对话失败（${body.code}）`);
+    }
+  }
+  const deltas = [];
+  const re = /"delta":"((?:[^"\\]|\\.)*)"/g;
+  let m;
+  while ((m = re.exec(text))) {
+    try { deltas.push(JSON.parse(`"${m[1]}"`)); } catch (_) { deltas.push(m[1]); }
+  }
+  const reply = deltas.join('').replace(/\s+/g, ' ').trim();
+  return reply.slice(0, 60);
+}
+
+async function runPetAchievementTask(account) {
+  const out = { ok: false, chatted: 0, claimed: 0, coin: 0, items: 0, points: 0, message: '' };
+  if (!CONFIG.PET_ACHIEVEMENT.ENABLED) { out.ok = true; out.message = '已关闭'; return out; }
+  if (account.mode !== 'app') { out.message = '仅 APP 模式可用'; return out; }
+  const h5 = createPetH5Instance(account);
+  try {
+    let tasks = await getPetAchievementTasks(h5, account);
+
+    // ① 每日「对话」：把今天不够的条数补齐；月常 100 条按剩余天数自动多补 1 条
+    const dailyChat = tasks.find(t => t.taskId === CONFIG.PET_ACHIEVEMENT.DAILY_CHAT_TASK_ID);
+    if (dailyChat && dailyChat.status !== 'CLAIMABLE' && dailyChat.status !== 'CLAIMED') {
+      const target = Number(dailyChat.targetCount || CONFIG.PET_ACHIEVEMENT.DAILY_CHAT_TARGET);
+      const done = Number(dailyChat.progress || 0);
+      let need = Math.max(0, target - done);
+      const monthlyChat = tasks.find(t => t.taskType === 'CHAT' && t.cycle === 'MONTHLY' && t.status !== 'CLAIMED');
+      if (monthlyChat && Number(monthlyChat.progress || 0) < Number(monthlyChat.targetCount || 0)) {
+        const now = new Date();
+        const daysLeft = new Date(now.getFullYear(), now.getMonth() + 1, 0).getDate() - now.getDate() + 1;
+        const deficit = Number(monthlyChat.targetCount) - Number(monthlyChat.progress || 0);
+        if (deficit > daysLeft * target) need += 1;
+      }
+      need = Math.min(need, CONFIG.PET_ACHIEVEMENT.MAX_CHAT_PER_RUN);
+      if (need > 0) {
+        log('info', `喵喵对话：今日 ${done}/${target}，本次补 ${need} 条...`, account.name);
+        for (let i = 0; i < need; i++) {
+          const line = CONFIG.PET_ACHIEVEMENT.CHAT_LINES[i % CONFIG.PET_ACHIEVEMENT.CHAT_LINES.length];
+          try {
+            const reply = await sendPetChatMessage(h5, account, line);
+            out.chatted += 1;
+            log('success', `喵喵对话：我说「${line}」${reply ? `，阿侬回「${reply}…」` : ''}`, account.name);
+          } catch (err) {
+            log('warning', `喵喵对话失败：${err.message}`, account.name);
+            break;
+          }
+          await sleep(1800 + Math.floor(Math.random() * 1200));
+        }
+        if (out.chatted) {
+          await sleep(600);
+          tasks = await getPetAchievementTasks(h5, account);
+        }
+      }
+    }
+
+    // ② 领掉所有 CLAIMABLE 的成就任务（日常 + 月常 + 单次）
+    for (const task of tasks) {
+      if (task.status !== 'CLAIMABLE') continue;
+      try {
+        const res = await requestWithRetry(h5, 'post', CONFIG.PET_ACHIEVEMENT.TASK_CLAIM_PATH, { taskId: task.taskId });
+        const body = normalizeH5Body(res.data);
+        if (!isH5Ok(body)) {
+          log('warning', `喵喵成就：领取「${task.name}」失败 ${(body && (body.message || body.msg)) || ''}`, account.name);
+          continue;
+        }
+        out.claimed += 1;
+        const rewards = Array.isArray(task.rewards) ? task.rewards : [];
+        for (const r of rewards) {
+          if (r.type === 'COIN') out.coin += Number(r.amount || 0);
+          else if (r.type === 'POINTS') out.points += Number(r.amount || 0);
+          else out.items += Number(r.quantity || 0);
+        }
+        const parts = [];
+        if (rewards.some(r => r.type === 'COIN')) parts.push(`+${rewards.filter(r => r.type === 'COIN').reduce((n, r) => n + Number(r.amount || 0), 0)} 社区币`);
+        if (rewards.some(r => r.type === 'POINTS')) parts.push(`+${rewards.filter(r => r.type === 'POINTS').reduce((n, r) => n + Number(r.amount || 0), 0)} 积分`);
+        if (rewards.some(r => r.type !== 'COIN' && r.type !== 'POINTS')) parts.push(`+${rewards.filter(r => r.type !== 'COIN' && r.type !== 'POINTS').reduce((n, r) => n + Number(r.quantity || 0), 0)} 道具`);
+        log('success', `喵喵成就：领取「${task.name}」${parts.length ? ' ' + parts.join('、') : ''}`, account.name);
+      } catch (err) {
+        log('warning', `喵喵成就：领取「${task.name}」异常 ${err.message}`, account.name);
+      }
+      await sleep(500);
+    }
+
+    out.ok = true;
+    out.message = [
+      out.chatted ? `对话 ${out.chatted} 条` : '',
+      out.claimed ? `领取 ${out.claimed} 个任务` : ''
+    ].filter(Boolean).join('，') || '暂无待领取';
+    log('info', `喵喵成就：${out.message}`, account.name);
+  } catch (err) {
+    out.message = err.message;
+    log('warning', `喵喵成就异常：${err.message}`, account.name);
+  }
+  return out;
+}
+
 // ========= 单账号处理主流程 =========
 // ========= 咸鱼百市（鱼塘）每日自产碎片 =========
 // GET selfProduce 本身就是「领取」动作：data 是本次产出的碎片，已领过则为 null。
@@ -1981,6 +2143,10 @@ async function processAccount(account) {
     await sleep(500);
     result.pet = await executePetTask(act, account);
 
+    // 喵喵成就任务领取 + 每日「对话」3 次（APP 角色页「去陪陪她」的同一接口）
+    await sleep(500);
+    result.petAchievement = await runPetAchievementTask(account);
+
     // 咸鱼百市：领取每日自产鱼的碎片（首页-签到福利-咸鱼百市）
     await sleep(500);
     result.fish = await runFishPondTask(apiXh, account);
@@ -2063,6 +2229,23 @@ function generateSummary(results) {
         summary += p.ok ? `  喵喵派遣: ℹ️ ${p.message}\n` : `  喵喵派遣: ⚠️ ${p.message || '未执行'}\n`;
       }
     }
+    if (r.petAchievement) {
+      const pa = r.petAchievement;
+      if (pa.ok) {
+        const bits = [];
+        if (pa.chatted) bits.push(`对话 ${pa.chatted} 条`);
+        if (pa.claimed) {
+          const gains = [];
+          if (pa.coin) gains.push(`+${pa.coin} 社区币`);
+          if (pa.points) gains.push(`+${pa.points} 积分`);
+          if (pa.items) gains.push(`+${pa.items} 道具`);
+          bits.push(`领 ${pa.claimed} 个任务${gains.length ? `（${gains.join('、')}）` : ''}`);
+        }
+        summary += `  喵喵成就: ✅ ${bits.join('，') || pa.message}\n`;
+      } else {
+        summary += `  喵喵成就: ⚠️ ${pa.message || '未执行'}\n`;
+      }
+    }
     if (r.heat) {
       const h = r.heat;
       if (h.claimed) summary += `  热力奖励: ✅ 领取 ${h.claimed}/${h.claimable} 个, +${h.coin} 咸豆（热力 ${h.heatValue}）\n`;
@@ -2116,4 +2299,4 @@ if (require.main === module) {
   main().catch(e => { console.error('❌ 脚本执行失败:', e); process.exit(1); });
 }
 
-module.exports = { main, _internal: { CONFIG, createRequestInstance, createAppInstance, getAccountsFromEnv, extractQuizQuestions, normalizeH5Body, decryptH5Payload, postDailyComment, runGuildTask, runCoinTask, runHeatTask, runQuizTask, checkAppToken, buildBullshitEssay, makeDailyPostTitle, executePostTask, executePetTask, getPetStatus, feedCatFood, doWelfareSignIn, runFishPondTask, runShopExchangeTask } };
+module.exports = { main, _internal: { CONFIG, createRequestInstance, createAppInstance, getAccountsFromEnv, extractQuizQuestions, normalizeH5Body, decryptH5Payload, postDailyComment, runGuildTask, runCoinTask, runHeatTask, runQuizTask, checkAppToken, buildBullshitEssay, makeDailyPostTitle, executePostTask, executePetTask, getPetStatus, feedCatFood, doWelfareSignIn, runFishPondTask, runShopExchangeTask, runPetAchievementTask } };
