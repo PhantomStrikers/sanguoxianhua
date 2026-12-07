@@ -95,7 +95,8 @@ const CONFIG = {
     LIKE_10: 3030, LIKE_RE: /点赞/,
     VIEW_3: 3029, VIEW_RE: /浏览/,
     SHARE_1: 3033, SHARE_RE: /分享/,
-    POST_1: 3031, POST_RE: /图文帖|视频帖/
+    POST_1: 3031, POST_RE: /图文帖|视频帖/,
+    WEEK_REPORT: 3036, WEEK_REPORT_RE: /战报/
   },
 
   // ===== 答题英雄（笔墨演武）=====
@@ -132,8 +133,9 @@ const CONFIG = {
 
   // ===== 每日发帖（咸豆任务：每日发表图文帖/视频帖1次）=====
   // 只发纯文字帖：标题「今日水贴-YYYY年M月D日」，正文用狗屁不通生成器拼，板块固定闲言闲语。
-  // 接口：POST /postings/sendPost { title, content, labelId }（多传字段会被判 1018，别加 gameId）
-  // 注意：APP 端对发帖有等级/时段限额，超限返回 code 1023；脚本按任务状态 + 本地缓存做幂等，正常一天只发一帖。
+  // 接口：POST /postings/sendPost { title, content, labelId, gameId }
+  // content 必须是 Slate 富文本 JSON 数组的字符串（如 [{"children":[{"text":"..."}],"type":"paragraph"}]），
+  // 传纯文本会被服务端误判成 code 1023「发帖数量已上限」；gameId 传 2（三国杀社区）才能落到 channelId 2 的板块。
   POST: {
     ENABLED: (process.env.SGS_POST ?? '1') !== '0',
     SEND_PATH: '/postings/sendPost',
@@ -839,14 +841,17 @@ async function executePostTask(apiXhInstance, account, taskInfo) {
 
   const title = makeDailyPostTitle();
   const content = buildBullshitEssay();
+  // 服务端要的是 Slate 富文本 JSON 数组字符串；纯文本会被误判成 1023 发帖限额
+  const richContent = JSON.stringify([{ children: [{ text: content }], type: 'paragraph' }]);
   result.title = title;
   log('info', `执行发帖任务：《${title}》 ${content.length} 字，板块 ${CONFIG.POST.LABEL_NAME}`, account.name);
 
   try {
     const res = await requestWithRetry(apiXhInstance, 'post', CONFIG.POST.SEND_PATH, {
       title,
-      content,
-      labelId: CONFIG.POST.LABEL_ID
+      content: richContent,
+      labelId: CONFIG.POST.LABEL_ID,
+      gameId: Number(CONFIG.GAME_ID)
     });
     const code = res.data?.code;
     result.code = code;
@@ -1231,6 +1236,22 @@ async function postDailyComment({ apiXh, forum }, account, postIds = []) {
       return result;
     }
   }
+
+  // 服务端幂等：Actions 每次都是全新环境、本地缓存会丢；每日赚币「发表1条评论」
+  // 只要不是未开始（-1）就说明今天已评过，直接跳过，保证多轮运行也只发一条。
+  try {
+    const coinList = await getCoinTaskGroups(apiXh, account);
+    const allCoinTasks = coinList && coinList.groups
+      ? [].concat(...coinList.groups.map(g => (g && g.taskInfos) || []))
+      : [];
+    const commentTask = allCoinTasks.find(t => t && /评论/.test(String(t.taskDesc || '')));
+    if (commentTask && commentTask.progressStatus !== -1) {
+      result.ok = true;
+      result.message = '今日评论任务已完成';
+      log('info', `每日赚币「${commentTask.taskDesc}」已完成，跳过评论`, account.name);
+      return result;
+    }
+  } catch (_) { /* 查询失败不影响正常评论 */ }
 
   const postId = postIds[0];
   result.postId = postId;
@@ -1831,6 +1852,44 @@ async function runShopExchangeTask(apiXhInstance, account) {
   return out;
 }
 
+// ========= 社区任务：本周查看 1 次「每周战报」 =========
+// 任务 3036，jumpPageUrl = https://xh.sanguosha.cn/h5/week。该 H5 只认 URL 上的 APP token，
+// 带着 token 访问一次服务端就记进度（一周一次，状态由服务端维护，天然幂等）。
+async function runWeeklyReportTask(apiXhInstance, account, analysis) {
+  const result = { ok: false, done: false, message: '' };
+  const token = account.appToken || account.token;
+  if (account.mode !== 'app' || !token) { result.message = '需要 APP 端 token'; return result; }
+
+  const task = (analysis && analysis.byId && analysis.byId[CONFIG.KEY_TASKS.WEEK_REPORT]) ||
+    (analysis && (analysis.daily || []).find(t => CONFIG.KEY_TASKS.WEEK_REPORT_RE.test(t.desc || '')));
+  if (task && task.status !== CONFIG.TASK_STATUS.NOT_STARTED) {
+    result.ok = true; result.done = true; result.message = '本周已完成';
+    return result;
+  }
+
+  try {
+    const url = 'https://xh.sanguosha.cn/h5/week?token=' + encodeURIComponent(token);
+    const res = await fetch(url, {
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36',
+        'Accept': 'text/html,application/xhtml+xml'
+      },
+      signal: AbortSignal.timeout(20000)
+    });
+    if (res.ok) {
+      result.ok = true; result.done = true; result.message = '已访问每周战报';
+      log('success', '社区任务：已访问「每周战报」H5，本周进度已记录', account.name);
+    } else {
+      result.message = `战报页 HTTP ${res.status}`;
+      log('warning', `社区任务：战报页访问失败 HTTP ${res.status}`, account.name);
+    }
+  } catch (err) {
+    result.message = err.message;
+    log('warning', `社区任务：战报页访问异常 ${err.message}`, account.name);
+  }
+  return result;
+}
+
 async function processAccount(account) {
   const result = { name: account.name, signIn: { success: false, reward: 0 }, welfare: { success: false }, userInfo: null, tasks: { total: 0, completed: 0 }, dailyResults: [], rewards: { claimed: 0 } };
   log('info', `\n======= 处理账号: ${account.name} =======`, account.name);
@@ -1881,6 +1940,10 @@ async function processAccount(account) {
     await sleep(800);
     const postTask = pickDailyTask(taskAnalysis, CONFIG.KEY_TASKS.POST_1, CONFIG.KEY_TASKS.POST_RE);
     result.post = await executePostTask(apiXh, account, postTask);
+
+    // 每周战报（社区任务「本周查看1次每周战报」）：带 APP token 访问 H5，一周一次
+    await sleep(500);
+    result.weekReport = await runWeeklyReportTask(apiXh, account, taskAnalysis);
 
     // 答题英雄（笔墨演武）：有 APP token 就走 APP 通道（答题页只认它）
     await sleep(500);
@@ -1976,6 +2039,9 @@ function generateSummary(results) {
       if (p.ok && p.message === '发布成功') summary += `  每日发帖: ✅《${p.title}》已发布${p.progress ? `，任务 ${p.progress}` : ''}\n`;
       else if (p.ok) summary += `  每日发帖: ℹ️ ${p.message}\n`;
       else summary += `  每日发帖: ⚠️ ${p.message || '未执行'}\n`;
+    }
+    if (r.weekReport && r.weekReport.message) {
+      summary += `  每周战报: ${r.weekReport.ok ? '✅ ' : '⚠️ '}${r.weekReport.message}\n`;
     }
     if (r.guild) {
       const g = r.guild;

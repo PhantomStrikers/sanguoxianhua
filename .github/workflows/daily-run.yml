@@ -31,7 +31,7 @@ jobs:
       - name: Run sanguosha script
         env:
           SGS_TOKENS: ${{ secrets.SGS_TOKENS }}
-          # 评论每天只发一次：只有 3:11 UTC（11:11 北京时间）那一轮发，避免 4 轮跑出 4 条一样的评论。
-          # 手动触发（workflow_dispatch）时 github.event.schedule 为空，也按"发"处理。
-          SGS_COMMENT: ${{ (github.event.schedule == '11 3 * * *' || github.event_name == 'workflow_dispatch') && '1' || '0' }}
+          # 评论每天只发一次：脚本会查每日赚币「发表1条评论」的服务端状态做幂等，
+          # 多轮运行也只会评一条，所以这里固定开启。
+          SGS_COMMENT: '1'
         run: node sanguosha.js          # 如果脚本文件名不同，请自行调整
