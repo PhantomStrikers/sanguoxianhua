@@ -1842,17 +1842,25 @@ async function runPetAchievementTask(account) {
       need = Math.min(need, CONFIG.PET_ACHIEVEMENT.MAX_CHAT_PER_RUN);
       if (need > 0) {
         log('info', `喵喵对话：今日 ${done}/${target}，本次补 ${need} 条...`, account.name);
-        for (let i = 0; i < need; i++) {
-          const line = CONFIG.PET_ACHIEVEMENT.CHAT_LINES[i % CONFIG.PET_ACHIEVEMENT.CHAT_LINES.length];
+        // 单条失败不直接放弃：失败后 1.5 秒重试，最多多试 2 次，仍失败就留给下一轮
+        let attempts = 0;
+        const maxAttempts = need + 2;
+        while (out.chatted < need && attempts < maxAttempts) {
+          const line = CONFIG.PET_ACHIEVEMENT.CHAT_LINES[attempts % CONFIG.PET_ACHIEVEMENT.CHAT_LINES.length];
+          attempts += 1;
           try {
             const reply = await sendPetChatMessage(h5, account, line);
             out.chatted += 1;
             log('success', `喵喵对话：我说「${line}」${reply ? `，阿侬回「${reply}…」` : ''}`, account.name);
           } catch (err) {
-            log('warning', `喵喵对话失败：${err.message}`, account.name);
-            break;
+            log('warning', `喵喵对话失败（第 ${attempts}/${maxAttempts} 次尝试）：${err.message}`, account.name);
+            if (attempts >= maxAttempts) break;
+            await sleep(1500);
           }
           await sleep(1800 + Math.floor(Math.random() * 1200));
+        }
+        if (out.chatted < need) {
+          log('warning', `喵喵对话：只成功 ${out.chatted}/${need} 条，剩余留给下一轮补`, account.name);
         }
       }
     }
