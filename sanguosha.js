@@ -198,6 +198,8 @@ const CONFIG = {
     TASK_LIST_PATH: '/act/v1/pet/achievement/task/list',   // GET ?gameId=2
     TASK_CLAIM_PATH: '/act/v1/pet/achievement/task/claim', // POST {taskId}
     CHAT_STREAM_PATH: '/act/v1/pet/chat/stream',           // POST {message}，SSE 流
+    SCORE_LIST_PATH: '/act/v1/pet/achievement/list',       // GET ?gameId=2，总分里程碑
+    SCORE_CLAIM_PATH: '/act/v1/pet/achievement/claim',     // POST {configId}，解锁后手动领
     DAILY_CHAT_TASK_ID: 36,
     DAILY_CHAT_TARGET: 3,
     MAX_CHAT_PER_RUN: 4,                                    // 日常 3 条 + 月常缺口补 1 条
@@ -1852,45 +1854,80 @@ async function runPetAchievementTask(account) {
           }
           await sleep(1800 + Math.floor(Math.random() * 1200));
         }
-        if (out.chatted) {
-          await sleep(600);
-          tasks = await getPetAchievementTasks(h5, account);
-        }
       }
     }
 
+    // 领奖前重新拉一次任务状态：喂食可能刚推进到 3/3，不能用开跑前的旧快照判断 CLAIMABLE
+    await sleep(400);
+    tasks = await getPetAchievementTasks(h5, account);
+
     // ② 领掉所有 CLAIMABLE 的成就任务（日常 + 月常 + 单次）
-    for (const task of tasks) {
-      if (task.status !== 'CLAIMABLE') continue;
-      try {
-        const res = await requestWithRetry(h5, 'post', CONFIG.PET_ACHIEVEMENT.TASK_CLAIM_PATH, { taskId: task.taskId });
-        const body = normalizeH5Body(res.data);
-        if (!isH5Ok(body)) {
-          log('warning', `喵喵成就：领取「${task.name}」失败 ${(body && (body.message || body.msg)) || ''}`, account.name);
-          continue;
+    //    任务进度由服务端事件异步推进，隔 2 秒再补扫一遍，避免「喂食刚完成但列表还是旧状态」漏领
+    const claimTasks = async (list) => {
+      for (const task of list) {
+        if (task.status !== 'CLAIMABLE') continue;
+        try {
+          const res = await requestWithRetry(h5, 'post', CONFIG.PET_ACHIEVEMENT.TASK_CLAIM_PATH, { taskId: task.taskId });
+          const body = normalizeH5Body(res.data);
+          if (!isH5Ok(body)) {
+            log('warning', `喵喵成就：领取「${task.name}」失败 ${(body && (body.message || body.msg)) || ''}`, account.name);
+            continue;
+          }
+          out.claimed += 1;
+          const rewards = Array.isArray(task.rewards) ? task.rewards : [];
+          for (const r of rewards) {
+            if (r.type === 'COIN') out.coin += Number(r.amount || 0);
+            else if (r.type === 'POINTS') out.points += Number(r.amount || 0);
+            else out.items += Number(r.quantity || 0);
+          }
+          const parts = [];
+          if (rewards.some(r => r.type === 'COIN')) parts.push(`+${rewards.filter(r => r.type === 'COIN').reduce((n, r) => n + Number(r.amount || 0), 0)} 社区币`);
+          if (rewards.some(r => r.type === 'POINTS')) parts.push(`+${rewards.filter(r => r.type === 'POINTS').reduce((n, r) => n + Number(r.amount || 0), 0)} 积分`);
+          if (rewards.some(r => r.type !== 'COIN' && r.type !== 'POINTS')) parts.push(`+${rewards.filter(r => r.type !== 'COIN' && r.type !== 'POINTS').reduce((n, r) => n + Number(r.quantity || 0), 0)} 道具`);
+          log('success', `喵喵成就：领取「${task.name}」${parts.length ? ' ' + parts.join('、') : ''}`, account.name);
+        } catch (err) {
+          log('warning', `喵喵成就：领取「${task.name}」异常 ${err.message}`, account.name);
         }
-        out.claimed += 1;
-        const rewards = Array.isArray(task.rewards) ? task.rewards : [];
-        for (const r of rewards) {
-          if (r.type === 'COIN') out.coin += Number(r.amount || 0);
-          else if (r.type === 'POINTS') out.points += Number(r.amount || 0);
-          else out.items += Number(r.quantity || 0);
-        }
-        const parts = [];
-        if (rewards.some(r => r.type === 'COIN')) parts.push(`+${rewards.filter(r => r.type === 'COIN').reduce((n, r) => n + Number(r.amount || 0), 0)} 社区币`);
-        if (rewards.some(r => r.type === 'POINTS')) parts.push(`+${rewards.filter(r => r.type === 'POINTS').reduce((n, r) => n + Number(r.amount || 0), 0)} 积分`);
-        if (rewards.some(r => r.type !== 'COIN' && r.type !== 'POINTS')) parts.push(`+${rewards.filter(r => r.type !== 'COIN' && r.type !== 'POINTS').reduce((n, r) => n + Number(r.quantity || 0), 0)} 道具`);
-        log('success', `喵喵成就：领取「${task.name}」${parts.length ? ' ' + parts.join('、') : ''}`, account.name);
-      } catch (err) {
-        log('warning', `喵喵成就：领取「${task.name}」异常 ${err.message}`, account.name);
+        await sleep(500);
       }
-      await sleep(500);
+    };
+    await claimTasks(tasks);
+    await sleep(2000);
+    await claimTasks(await getPetAchievementTasks(h5, account));
+
+    // ③ 总分成就里程碑：unlocked 且未领取时手动领（body 是 {configId}）
+    try {
+      const scoreRes = await requestWithRetry(h5, 'get', CONFIG.PET_ACHIEVEMENT.SCORE_LIST_PATH, { gameId: CONFIG.PET_ACHIEVEMENT.GAME_ID });
+      const scoreBody = normalizeH5Body(scoreRes.data);
+      if (isH5Ok(scoreBody) && scoreBody.data) {
+        const list = Array.isArray(scoreBody.data.achievements) ? scoreBody.data.achievements : [];
+        for (const a of list) {
+          if (!a || !a.unlocked || a.rewardClaimed) continue;
+          try {
+            const res = await requestWithRetry(h5, 'post', CONFIG.PET_ACHIEVEMENT.SCORE_CLAIM_PATH, { configId: a.configId });
+            const body = normalizeH5Body(res.data);
+            if (!isH5Ok(body)) {
+              log('warning', `喵喵成就：领取总分成就「${a.name}」失败 ${(body && (body.message || body.msg)) || ''}`, account.name);
+              continue;
+            }
+            out.claimed += 1;
+            out.points += Number(a.rewardAmount || 0);
+            log('success', `喵喵成就：领取总分成就「${a.name}」（${a.threshold} 分）+${a.rewardAmount} 积分`, account.name);
+          } catch (err) {
+            log('warning', `喵喵成就：领取总分成就「${a.name}」异常 ${err.message}`, account.name);
+          }
+          await sleep(500);
+        }
+      }
+    } catch (err) {
+      log('warning', `喵喵成就：总分成就检查失败 ${err.message}`, account.name);
     }
 
     out.ok = true;
     out.message = [
       out.chatted ? `对话 ${out.chatted} 条` : '',
-      out.claimed ? `领取 ${out.claimed} 个任务` : ''
+      out.claimed ? `领取 ${out.claimed} 个奖励` : '',
+      out.points ? `+${out.points} 积分` : ''
     ].filter(Boolean).join('，') || '暂无待领取';
     log('info', `喵喵成就：${out.message}`, account.name);
   } catch (err) {
