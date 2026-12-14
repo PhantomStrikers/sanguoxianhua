@@ -169,11 +169,12 @@ const CONFIG = {
   // ===== 喵喵代理人（蒸蒸茶馆 → 来养猫!）派遣 =====
   // 任务要在「每日赚币」之后跑：每日赚币前三个任务给的食物，正是派遣时要携带的道具。
   // 每天派遣额度按「故事数」算：1/3/6/12 小时分别消耗 1/2/3/4 个，每日上限 4 个。
-  // 所以按时长从大到小依次尝试，塞得下就派；派遣奖励在小猫右边，领完就消失。
+  // 优先 1 小时：性价比最高，也便于一天内多次派遣凑「每日派遣 2 次」成就。
   PET: {
     ENABLED: (process.env.SGS_PET ?? '1') !== '0',
     STATUS_PATH: '/act/v1/pet/mission/status',      // POST {} 派遣状态
     DISPATCH_PATH: '/act/v1/pet/mission/dispatch',  // POST { duration, carriedItemIds }
+    HOURS_PREFERENCE: [1, 3, 6, 12],                // 派遣时长优先级：1h 最优
     CLAIM_PATH: '/act/v1/pet/mission/claim',        // POST {} 领取派遣奖励
     REDDOT_PATH: '/act/v1/pet/mission/reward/reddot',
     ITEMS_PATH: '/act/v1/pet/cabinet/items',        // 橱窗道具（type=food 可携带）
@@ -1737,11 +1738,16 @@ async function executePetTask(actInstance, account) {
       return result;
     }
 
-    // ③ 时长从大到小挑一个塞得下的
+    // ③ 时长按偏好从短到长挑：优先 1h，性价比最高（也方便一天内多次派遣）
     const points = await getPetPoints(actInstance, account);
+    const pref = CONFIG.PET.HOURS_PREFERENCE;
+    const rank = (h) => {
+      const i = pref.indexOf(Number(h));
+      return i === -1 ? pref.length : i;
+    };
     const durations = (status.durations || [])
       .filter(d => d && d.selectable !== false)
-      .sort((a, b) => Number(b.hours) - Number(a.hours));
+      .sort((a, b) => rank(a.hours) - rank(b.hours));
     const remainingStories = Number(status.remainingStoryCount ?? status.dailyStoryLimit ?? 0);
     const pick = durations.find(d => Number(d.storyCount) <= remainingStories && Number(d.pointsCost) <= points);
     if (!pick) {
