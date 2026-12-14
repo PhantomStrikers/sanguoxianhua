@@ -194,6 +194,7 @@ const CONFIG = {
   // 「来养猫!」→ 成就页：任务达成后 status=CLAIMABLE，POST task/claim {taskId} 领奖。
   // 「对话」就是 APP 角色页点「去陪陪她」打开的 H5 里的同一条接口：
   // POST chat/stream {message}，发一条算一次；日常任务要 3 次，月常累计 100 次。
+  // 月常 100 次按每天 4 条安排（约 25 天完成）；若月底前缺口更大，会自动按剩余天数加速。
   PET_ACHIEVEMENT: {
     ENABLED: (process.env.SGS_PET_ACH ?? '1') !== '0',
     TASK_LIST_PATH: '/act/v1/pet/achievement/task/list',   // GET ?gameId=2
@@ -203,7 +204,8 @@ const CONFIG = {
     SCORE_CLAIM_PATH: '/act/v1/pet/achievement/claim',     // POST {configId}，解锁后手动领
     DAILY_CHAT_TASK_ID: 36,
     DAILY_CHAT_TARGET: 3,
-    MAX_CHAT_PER_RUN: 4,                                    // 日常 3 条 + 月常缺口补 1 条
+    CHAT_PER_DAY: 4,                                        // 每天对话条数：4 条 × 25 天 = 月常 100 次
+    MAX_CHAT_PER_RUN: 6,                                    // 单轮上限，月底缺口大时加速用
     CHAT_LINES: [
       '阿侬今天过得怎么样呀？',
       '今天也要乖乖吃饭、好好睡觉哦～',
@@ -1838,13 +1840,16 @@ async function runPetAchievementTask(account) {
       const target = Number(dailyChat.targetCount || CONFIG.PET_ACHIEVEMENT.DAILY_CHAT_TARGET);
       const done = Number(dailyChat.progress || 0);
       let need = Math.max(0, target - done);
+      // 月常 100 次：每天至少 4 条（4 × 25 天 ≈ 100）；若按剩余天数算缺口更大，则自动加速
+      let targetPerDay = CONFIG.PET_ACHIEVEMENT.CHAT_PER_DAY;
       const monthlyChat = tasks.find(t => t.taskType === 'CHAT' && t.cycle === 'MONTHLY' && t.status !== 'CLAIMED');
       if (monthlyChat && Number(monthlyChat.progress || 0) < Number(monthlyChat.targetCount || 0)) {
         const now = new Date();
         const daysLeft = new Date(now.getFullYear(), now.getMonth() + 1, 0).getDate() - now.getDate() + 1;
         const deficit = Number(monthlyChat.targetCount) - Number(monthlyChat.progress || 0);
-        if (deficit > daysLeft * target) need += 1;
+        targetPerDay = Math.max(targetPerDay, Math.ceil(deficit / Math.max(1, daysLeft)));
       }
+      need = Math.max(need, targetPerDay - done);
       need = Math.min(need, CONFIG.PET_ACHIEVEMENT.MAX_CHAT_PER_RUN);
       if (need > 0) {
         log('info', `喵喵对话：今日 ${done}/${target}，本次补 ${need} 条...`, account.name);
