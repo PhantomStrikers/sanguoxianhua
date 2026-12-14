@@ -1869,16 +1869,23 @@ async function runPetAchievementTask(account) {
     await sleep(400);
     tasks = await getPetAchievementTasks(h5, account);
 
-    // ② 领掉所有 CLAIMABLE 的成就任务（日常 + 月常 + 单次）
-    //    任务进度由服务端事件异步推进，隔 2 秒再补扫一遍，避免「喂食刚完成但列表还是旧状态」漏领
+    // ② 领掉所有可领的成就任务（日常 + 月常 + 单次）
+    //    服务端对「喂食」类任务的进度/状态刷新可能明显滞后：除了 CLAIMABLE，只要 progress
+    //    已达标、状态还没翻成 CLAIMED 也尝试领一次，并在 ~48 秒内轮询补扫；同一任务失败 2 次就放弃。
+    const failCounts = new Map();
+    const isDue = (t) => Number(t.targetCount) > 0
+      && Number(t.progress) >= Number(t.targetCount)
+      && t.status !== 'CLAIMED';
     const claimTasks = async (list) => {
       for (const task of list) {
-        if (task.status !== 'CLAIMABLE') continue;
+        if (!isDue(task)) continue;
+        if ((failCounts.get(task.taskId) || 0) >= 2) continue;
         try {
           const res = await requestWithRetry(h5, 'post', CONFIG.PET_ACHIEVEMENT.TASK_CLAIM_PATH, { taskId: task.taskId });
           const body = normalizeH5Body(res.data);
           if (!isH5Ok(body)) {
-            log('warning', `喵喵成就：领取「${task.name}」失败 ${(body && (body.message || body.msg)) || ''}`, account.name);
+            failCounts.set(task.taskId, (failCounts.get(task.taskId) || 0) + 1);
+            log('warning', `喵喵成就：领取「${task.name}」失败（${task.progress}/${task.targetCount}，${task.status}）：${(body && (body.message || body.msg)) || ''}`, account.name);
             continue;
           }
           out.claimed += 1;
@@ -1894,14 +1901,21 @@ async function runPetAchievementTask(account) {
           if (rewards.some(r => r.type !== 'COIN' && r.type !== 'POINTS')) parts.push(`+${rewards.filter(r => r.type !== 'COIN' && r.type !== 'POINTS').reduce((n, r) => n + Number(r.quantity || 0), 0)} 道具`);
           log('success', `喵喵成就：领取「${task.name}」${parts.length ? ' ' + parts.join('、') : ''}`, account.name);
         } catch (err) {
-          log('warning', `喵喵成就：领取「${task.name}」异常 ${err.message}`, account.name);
+          failCounts.set(task.taskId, (failCounts.get(task.taskId) || 0) + 1);
+          log('warning', `喵喵成就：领取「${task.name}」异常（${task.progress}/${task.targetCount}，${task.status}）${err.message}`, account.name);
         }
         await sleep(500);
       }
     };
     await claimTasks(tasks);
-    await sleep(2000);
-    await claimTasks(await getPetAchievementTasks(h5, account));
+    for (let round = 0; round < 6; round++) {
+      const list = await getPetAchievementTasks(h5, account);
+      const due = list.filter(t => isDue(t) && (failCounts.get(t.taskId) || 0) < 2);
+      if (!due.length) break;
+      log('info', `喵喵成就：还有 ${due.length} 个奖励待领（${due.map(t => `${t.name} ${t.progress}/${t.targetCount}`).join('、')}），重试中...`, account.name);
+      await sleep(8000);
+      await claimTasks(list);
+    }
 
     // ③ 总分成就里程碑：unlocked 且未领取时手动领（body 是 {configId}）
     try {
