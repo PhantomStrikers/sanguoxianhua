@@ -202,6 +202,8 @@ const CONFIG = {
     CHAT_STREAM_PATH: '/act/v1/pet/chat/stream',           // POST {message}，SSE 流
     SCORE_LIST_PATH: '/act/v1/pet/achievement/list',       // GET ?gameId=2，总分里程碑
     SCORE_CLAIM_PATH: '/act/v1/pet/achievement/claim',     // POST {configId}，解锁后手动领
+    DAILY_REWARD_PATH: '/act/v1/pet/daily-reward/popup',   // GET ?gameId=2，惰性发放每日登录 +30 积分与食物道具
+    DAILY_REWARD_NOTIFIED_PATH: '/act/v1/pet/daily-reward/notified', // POST ?gameId=2，标记当日奖励已告知
     DAILY_CHAT_TASK_ID: 36,
     DAILY_CHAT_TARGET: 3,
     CHAT_PER_DAY: 4,                                        // 每天对话条数：4 条 × 25 天 = 月常 100 次
@@ -1705,7 +1707,11 @@ async function executePetTask(actInstance, account) {
 
   try {
     // ⓪ 先喂猫：每日 5 只猫粮，全部喂给当前最低的一维
-    const feed = await feedCatFood(actInstance, account);
+    //    走猫页的 H5 通道（App-System: h5），与用户手动喂食同一条链路：
+    //    Android 通道喂食虽然扣粮/加属性，但「每日喂食任务」进度不会刷新，
+    //    要等用户打开 APP（触发每日登录）才补算，导致成就里一直显示待领取。
+    const petH5 = createPetH5Instance(account);
+    const feed = await feedCatFood(petH5, account);
     if (feed.fed > 0) {
       result.fed = feed.fed;
       result.fedMessage = feed.message;
@@ -1791,6 +1797,42 @@ async function executePetTask(actInstance, account) {
 }
 
 // ========= 喵喵成就任务（日常/月常）领取 + 每日「对话」 =========
+// 每日登录奖励：GET popup 时服务端「内部惰性发放」每日 +30 积分与食物道具。
+// 用户不打开 APP 时没人调这个接口，积分/道具就领不到；每日喂食任务的进度也一直不结算。
+async function collectPetDailyReward(account) {
+  const out = { ok: false, granted: false, items: 0, message: '' };
+  const h5 = createPetH5Instance(account);
+  try {
+    const res = await requestWithRetry(h5, 'get', CONFIG.PET_ACHIEVEMENT.DAILY_REWARD_PATH, {
+      gameId: CONFIG.PET_ACHIEVEMENT.GAME_ID
+    });
+    const body = normalizeH5Body(res.data);
+    if (!isH5Ok(body)) {
+      out.message = (body && (body.message || body.msg)) || '每日登录奖励获取失败';
+      return out;
+    }
+    const data = body.data || {};
+    out.ok = true;
+    out.granted = Boolean(data.shouldPopup);
+    const items = Array.isArray(data.items) ? data.items : [];
+    out.items = items.reduce((n, it) => n + Number(it.quantity || 0), 0);
+    if (out.granted) {
+      const text = items.map(it => `${it.name}×${it.quantity ?? 1}`).join('、');
+      log('success', `喵喵每日登录：+30 积分${text ? `，${text}` : ''}`, account.name);
+      // 标记当日奖励已告知，避免 APP 里再次弹窗（失败不影响已发奖励）
+      await h5.request({
+        url: CONFIG.PET_ACHIEVEMENT.DAILY_REWARD_NOTIFIED_PATH,
+        method: 'post',
+        params: { gameId: CONFIG.PET_ACHIEVEMENT.GAME_ID },
+        timeout: CONFIG.REQUEST_TIMEOUT
+      }).catch(() => {});
+    }
+  } catch (err) {
+    out.message = err.message;
+  }
+  return out;
+}
+
 async function getPetAchievementTasks(h5, account) {
   const res = await requestWithRetry(h5, 'get', CONFIG.PET_ACHIEVEMENT.TASK_LIST_PATH, {
     gameId: CONFIG.PET_ACHIEVEMENT.GAME_ID
@@ -1832,7 +1874,15 @@ async function runPetAchievementTask(account) {
   if (account.mode !== 'app') { out.message = '仅 APP 模式可用'; return out; }
   const h5 = createPetH5Instance(account);
   try {
+    // ⓪ 每日登录奖励：惰性发放 +30 积分与食物道具，同时让服务端结算今天已完成的喂食进度。
+    //    以前脚本从不调这个接口，喂食任务会一直停在不可领取，直到用户自己打开 APP 才补算。
+    await collectPetDailyReward(account);
+
     let tasks = await getPetAchievementTasks(h5, account);
+    const feedTask = tasks.find(t => t.taskType === 'FEED' && t.cycle === 'DAILY');
+    if (feedTask) {
+      log('info', `喵喵成就：喂食任务 ${feedTask.progress}/${feedTask.targetCount}（${feedTask.status}）`, account.name);
+    }
 
     // ① 每日「对话」：把今天不够的条数补齐；月常 100 条按剩余天数自动多补 1 条
     const dailyChat = tasks.find(t => t.taskId === CONFIG.PET_ACHIEVEMENT.DAILY_CHAT_TASK_ID);
