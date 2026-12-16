@@ -35,6 +35,7 @@
  *   SGS_COIN=0            关闭「赚社区币-每日赚币」领取（默认开启，放在流程最后一步）
  *   SGS_POST=0            关闭每日发帖（默认开启；APP 模式专用，一天一帖，板块闲言闲语）
  *   SGS_PET=0             关闭喵喵代理人（默认开启；排在每日赚币之后：喂猫粮 + 带食物派遣 + 领派遣奖励）
+ *   SGS_VOICE=0           关闭语聊直播间送互动道具（默认开启；排在每日赚币之前，没有直播间/房内只有自己时自动跳过）
  */
 
 const axios = require('axios');
@@ -243,6 +244,28 @@ const CONFIG = {
     GOOD_KEYWORD: '礼盒',            // 仅兜底用，正常不依赖名称
     GOOD_PRICE: 800,
     GAME_ID: 2
+  },
+
+  // ===== 语聊直播间 · 送互动道具（每日赚币任务）=====
+  // 「发现-语聊」里的直播间：列表 → 详情（serverIp/userIds）→ 连直播间网关 → gate.login →
+  // room.join → room.useitem，给房间里的其他人送 1 个已拥有的互动道具。
+  // 网关是自研 Nano WebSocket 协议（不走 HTTP），需要 APP token；没有在线房间或房间里
+  // 只有自己时直接跳过。能否领奖看任务 5004 的服务端状态。
+  VOICE_CHAT: {
+    ENABLED: (process.env.SGS_VOICE ?? '1') !== '0',
+    LIST_PATH: '/user/voice-chat-room/list',
+    DETAIL_PATH: '/user/voice-chat-room/detailByRoomId',
+    PROP_LIST_PATH: '/user/voice-chat-room/propList',
+    TASK_ID: 5004,
+    TASK_RE: /语音聊天室.*互动道具|互动道具/,
+    GAME_ID: 2,
+    PAGE_SIZE: 10,
+    MAX_ROOMS: 5,
+    WS_TIMEOUT_MS: 20000,
+    TASK_WAIT_MS: 12000,
+    TASK_POLL_MS: 1500,
+    GATE_VERSION: '1.0.0',
+    GATE_TYPE: 'android-ws'
   },
 
   // ===== 签到福利 · 热力奖励（热力横幅）=====
@@ -1599,6 +1622,308 @@ async function runCoinTask(apiXhInstance, account) {
   return result;
 }
 
+// ========= 语聊直播间 · 送互动道具（每日赚币任务） =========
+// 直播间网关是自研 Nano WebSocket 协议，不走 HTTP：
+//   WS 帧：[1字节类型][3字节大端长度][payload]；type 1 握手(JSON)、type 2 握手确认、type 3 心跳、type 4 业务包。
+//   业务包：请求 [0x00][varint msgId][1字节 route 长度][route][protobuf]；
+//          响应 [0x04][varint msgId][protobuf]。
+// 流程：gate.login → room.join → room.useitem，令牌用 APP 端 token，送道具对象必须是房间里的其他用户。
+let voiceWsModule = null;
+try { voiceWsModule = require('ws'); } catch (_) { voiceWsModule = null; }
+
+function encodeVoiceVarint(n) {
+  let value = BigInt(n);
+  if (value < 0n) throw new Error('varint 不支持负数');
+  const out = [];
+  while (value >= 128n) { out.push(Number(value & 127n) | 0x80); value >>= 7n; }
+  out.push(Number(value));
+  return Buffer.from(out);
+}
+
+function voicePbVarint(field, n) {
+  return Buffer.concat([encodeVoiceVarint((field << 3) | 0), encodeVoiceVarint(n)]);
+}
+
+function voicePbString(field, str) {
+  const b = Buffer.from(String(str), 'utf8');
+  return Buffer.concat([encodeVoiceVarint((field << 3) | 2), encodeVoiceVarint(b.length), b]);
+}
+
+function voicePbBytes(field, buf) {
+  return Buffer.concat([encodeVoiceVarint((field << 3) | 2), encodeVoiceVarint(buf.length), buf]);
+}
+
+// 极简 protobuf 解析：只需要读出 code/msg 等标量字段
+function decodeVoicePbFields(buf) {
+  const fields = [];
+  let i = 0;
+  function readVarint() {
+    let n = 0n, shift = 0n;
+    while (i < buf.length) {
+      const c = buf[i++];
+      n |= BigInt(c & 127) << shift;
+      if (!(c & 128)) break;
+      shift += 7n;
+    }
+    return n;
+  }
+  while (i < buf.length) {
+    const tag = Number(readVarint());
+    const field = tag >> 3;
+    const wire = tag & 7;
+    if (wire === 0) fields.push({ field, wire, value: readVarint() });
+    else if (wire === 2) { const len = Number(readVarint()); fields.push({ field, wire, value: buf.subarray(i, i + len) }); i += len; }
+    else if (wire === 1) { fields.push({ field, wire, value: buf.subarray(i, i + 8) }); i += 8; }
+    else if (wire === 5) { fields.push({ field, wire, value: buf.subarray(i, i + 4) }); i += 4; }
+    else break;
+  }
+  return fields;
+}
+
+function voicePbNumber(fields, field) {
+  const f = fields.find(x => x.field === field);
+  return f && typeof f.value === 'bigint' ? Number(f.value) : undefined;
+}
+
+function voicePbText(fields, field) {
+  const f = fields.find(x => x.field === field);
+  return f && Buffer.isBuffer(f.value) ? f.value.toString('utf8') : '';
+}
+
+function voiceFrame(type, payload) {
+  const body = payload || Buffer.alloc(0);
+  const head = Buffer.alloc(4);
+  head[0] = type;
+  head[1] = (body.length >> 16) & 0xff;
+  head[2] = (body.length >> 8) & 0xff;
+  head[3] = body.length & 0xff;
+  return Buffer.concat([head, body]);
+}
+
+function parseVoiceFrames(buf) {
+  const frames = [];
+  let off = 0;
+  while (off + 4 <= buf.length) {
+    const type = buf[off];
+    const len = (buf[off + 1] << 16) | (buf[off + 2] << 8) | buf[off + 3];
+    if (off + 4 + len > buf.length) break;
+    frames.push({ type, payload: buf.subarray(off + 4, off + 4 + len) });
+    off += 4 + len;
+  }
+  return frames;
+}
+
+function voiceRequestPacket(msgId, route, payload) {
+  const rb = Buffer.from(route, 'utf8');
+  return Buffer.concat([Buffer.from([0x00]), encodeVoiceVarint(msgId), Buffer.from([rb.length]), rb, payload || Buffer.alloc(0)]);
+}
+
+function decodeVoicePacket(buf) {
+  if (!buf || !buf.length) return null;
+  const first = buf[0];
+  const type = (first >> 1) & 7;
+  const compressed = (first & 1) === 1;
+  let i = 1;
+  function readVarint() {
+    let n = 0, shift = 0;
+    while (i < buf.length) {
+      const c = buf[i++];
+      n |= (c & 127) << shift;
+      if (!(c & 128)) break;
+      shift += 7;
+    }
+    return n >>> 0;
+  }
+  const msgId = (type === 0 || type === 2) ? readVarint() : null;
+  let route = null;
+  if (type !== 2) {
+    if (compressed) { i += 2; } else { const len = buf[i++]; route = buf.subarray(i, i + len).toString('utf8'); i += len; }
+  }
+  return { type, compressed, msgId, route, payload: buf.subarray(i) };
+}
+
+// 连接直播间并完成一次赠送；resolve { ok, message }
+function voiceRoomSendGift(serverIp, { token, roomId, targetUserId, itemId, timeoutMs = 20000 }) {
+  return new Promise((resolve) => {
+    if (!voiceWsModule) { resolve({ ok: false, message: '缺少 ws 依赖（请先 npm install）' }); return; }
+    let done = false;
+    let ws = null;
+    const timer = setTimeout(() => finish({ ok: false, message: '连接直播间超时' }), timeoutMs);
+    function finish(res) {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      try { if (ws) ws.close(); } catch (_) {}
+      resolve(res);
+    }
+    try {
+      ws = new voiceWsModule(serverIp, { handshakeTimeout: 8000 });
+    } catch (err) { finish({ ok: false, message: err.message }); return; }
+
+    ws.on('open', () => {
+      const hello = JSON.stringify({ sys: { version: CONFIG.VOICE_CHAT.GATE_VERSION, type: CONFIG.VOICE_CHAT.GATE_TYPE }, user: {} });
+      ws.send(voiceFrame(1, Buffer.from(hello, 'utf8')));
+    });
+
+    ws.on('message', (data) => {
+      if (done) return;
+      let buf;
+      try { buf = Buffer.isBuffer(data) ? data : Buffer.from(data); } catch (_) { return; }
+      for (const frame of parseVoiceFrames(buf)) {
+        if (frame.type === 1) {
+          let code = 200;
+          try {
+            const hs = JSON.parse(frame.payload.toString('utf8'));
+            if (hs && hs.code !== undefined) code = Number(hs.code);
+          } catch (_) { /* 非 JSON 就按成功处理 */ }
+          if (code !== 200) { finish({ ok: false, message: `直播间握手失败（code=${code}）` }); return; }
+          ws.send(voiceFrame(2));
+          ws.send(voiceFrame(4, voiceRequestPacket(1, 'gate.login', voicePbString(1, token))));
+        } else if (frame.type === 4) {
+          const pkt = decodeVoicePacket(frame.payload);
+          if (!pkt || pkt.type !== 2) continue;
+          const fields = decodeVoicePbFields(pkt.payload);
+          const code = voicePbNumber(fields, 1) ?? 0;
+          const msg = voicePbText(fields, 2);
+          if (pkt.msgId === 1) {
+            if (code !== 0) { finish({ ok: false, message: `直播间登录失败：${msg || code}` }); return; }
+            ws.send(voiceFrame(4, voiceRequestPacket(2, 'room.join', voicePbVarint(1, roomId))));
+          } else if (pkt.msgId === 2) {
+            if (code !== 0) { finish({ ok: false, message: `进入直播间失败：${msg || code}` }); return; }
+            const useitem = Buffer.concat([
+              voicePbVarint(2, itemId),
+              voicePbBytes(3, encodeVoiceVarint(targetUserId))
+            ]);
+            ws.send(voiceFrame(4, voiceRequestPacket(3, 'room.useitem', useitem)));
+          } else if (pkt.msgId === 3) {
+            if (code !== 0) { finish({ ok: false, message: `送互动道具失败：${msg || code}` }); return; }
+            setTimeout(() => finish({ ok: true, message: '赠送成功' }), 800);
+            return;
+          }
+        }
+      }
+    });
+
+    ws.on('error', (err) => finish({ ok: false, message: `直播间连接异常：${err.message}` }));
+    ws.on('close', () => { if (!done) finish({ ok: false, message: '直播间连接被关闭' }); });
+  });
+}
+
+function findVoiceChatGiftTask(groups) {
+  for (const g of (groups || [])) {
+    for (const t of ((g && g.taskInfos) || [])) {
+      if (!t) continue;
+      if (t.taskId === CONFIG.VOICE_CHAT.TASK_ID || CONFIG.VOICE_CHAT.TASK_RE.test(t.taskDesc || '')) return t;
+    }
+  }
+  return null;
+}
+
+async function waitForVoiceChatGiftTask(apiXhInstance, account) {
+  const deadline = Date.now() + CONFIG.VOICE_CHAT.TASK_WAIT_MS;
+  while (Date.now() < deadline) {
+    await sleep(CONFIG.VOICE_CHAT.TASK_POLL_MS);
+    try {
+      const info = await getCoinTaskGroups(apiXhInstance, account);
+      const task = info.groups ? findVoiceChatGiftTask(info.groups) : null;
+      if (task && (task.progressStatus === CONFIG.COIN.STATUS_CLAIMABLE || task.progressStatus === CONFIG.COIN.STATUS_CLAIMED)) return task;
+    } catch (_) { /* 继续轮询 */ }
+  }
+  return null;
+}
+
+async function runVoiceChatTask(apiXhInstance, account) {
+  const out = { ok: false, sent: false, message: '' };
+  if (!CONFIG.VOICE_CHAT.ENABLED) { out.ok = true; out.message = '已关闭'; return out; }
+  const token = account.appToken || (account.mode === 'app' ? account.token : '');
+  if (!token) { out.ok = true; out.message = '需要 APP 端 token'; return out; }
+  const tokenPayload = decodeJwtPayload(token) || {};
+  const selfId = Number(tokenPayload.userId || tokenPayload.sub || 0);
+  if (!selfId) { out.message = '无法从 token 解析用户ID'; return out; }
+
+  // 今天已经领过（或已可领）就不用再送道具了
+  let groups = null;
+  try {
+    const info = await getCoinTaskGroups(apiXhInstance, account);
+    if (info.groups) groups = info.groups;
+  } catch (err) {
+    log('warning', `语聊送礼：任务列表获取失败: ${err.message}`, account.name);
+  }
+  if (groups) {
+    const cur = findVoiceChatGiftTask(groups);
+    if (cur && cur.progressStatus === CONFIG.COIN.STATUS_CLAIMED) { out.ok = true; out.message = '今日已领取'; return out; }
+    if (cur && cur.progressStatus === CONFIG.COIN.STATUS_CLAIMABLE) { out.ok = true; out.message = '今日奖励已可领取'; return out; }
+    if (cur && Number(cur.targetProgressValue) > 0 && Number(cur.currentProgressValue) >= Number(cur.targetProgressValue)) {
+      out.ok = true; out.message = '今日已送过互动道具（等待结算）'; return out;
+    }
+  }
+
+  // 直播间列表（只取有在线人数的）
+  let rooms = [];
+  try {
+    const res = await requestWithRetry(apiXhInstance, 'get', CONFIG.VOICE_CHAT.LIST_PATH, { gameId: CONFIG.VOICE_CHAT.GAME_ID, page: 1, pageSize: CONFIG.VOICE_CHAT.PAGE_SIZE });
+    const body = normalizeH5Body(res.data);
+    if (!isH5Ok(body)) { out.message = `直播间列表失败：${(body && (body.message || body.msg)) || '接口异常'}`; return out; }
+    const data = body.data || {};
+    rooms = Array.isArray(data.list) ? data.list : (Array.isArray(data) ? data : []);
+  } catch (err) { out.message = err.message; return out; }
+  rooms = rooms.filter(r => r && Number(r.onlineCount ?? r.onlineNum ?? 0) > 0);
+  if (!rooms.length) { out.ok = true; out.message = '没有开启中的直播间'; return out; }
+
+  // 找一个已拥有的互动道具
+  let item = null;
+  try {
+    const res = await requestWithRetry(apiXhInstance, 'get', CONFIG.VOICE_CHAT.PROP_LIST_PATH, { gameId: CONFIG.VOICE_CHAT.GAME_ID });
+    const body = normalizeH5Body(res.data);
+    const propGroups = body && Array.isArray(body.data) ? body.data : [];
+    const propGroup = propGroups.find(g => g && (g.typeId === 1 || /互动道具/.test(g.typeName || ''))) || propGroups[0];
+    const items = (propGroup && propGroup.list) || [];
+    item = items.find(x => x && Number(x.haveNum) > 0);
+  } catch (err) { log('warning', `语聊送礼：道具列表获取失败: ${err.message}`, account.name); }
+  if (!item) { out.message = '没有可用的互动道具'; return out; }
+  const itemName = String(item.name || '').replace(/\t/g, '').trim();
+
+  for (const room of rooms.slice(0, CONFIG.VOICE_CHAT.MAX_ROOMS)) {
+    let detail;
+    try {
+      const res = await requestWithRetry(apiXhInstance, 'get', CONFIG.VOICE_CHAT.DETAIL_PATH, { gameId: CONFIG.VOICE_CHAT.GAME_ID, roomId: room.id });
+      const body = normalizeH5Body(res.data);
+      if (!isH5Ok(body) || !body.data) continue;
+      detail = body.data;
+    } catch (err) {
+      log('warning', `语聊送礼：房间 ${room.id} 详情获取失败: ${err.message}`, account.name);
+      continue;
+    }
+    if (!detail.serverIp) continue;
+    const targetId = (detail.userIds || []).map(Number).find(id => id && id !== selfId);
+    if (!targetId) continue;             // 房间里只有自己
+    const title = String(detail.title || room.title || room.id);
+    log('info', `语聊送礼：进入直播间「${title}」，给 ${targetId} 送「${itemName}」`, account.name);
+    const sent = await voiceRoomSendGift(detail.serverIp, {
+      token,
+      roomId: Number(detail.id || room.id),
+      targetUserId: targetId,
+      itemId: Number(item.id),
+      timeoutMs: CONFIG.VOICE_CHAT.WS_TIMEOUT_MS
+    });
+    if (sent.ok) {
+      out.ok = true;
+      out.sent = true;
+      out.message = `直播间「${title}」向 ${targetId} 赠送「${itemName}」`;
+      log('success', `语聊送礼：${out.message}`, account.name);
+      const task = await waitForVoiceChatGiftTask(apiXhInstance, account);
+      if (task) log('success', `语聊送礼：每日赚币任务已${task.progressStatus === CONFIG.COIN.STATUS_CLAIMED ? '领取' : '可领取'}`, account.name);
+      else log('info', '语聊送礼：任务状态暂未更新，后续运行会再检查', account.name);
+      return out;
+    }
+    log('warning', `语聊送礼：房间「${title}」失败: ${sent.message}`, account.name);
+    await sleep(600);
+  }
+  out.ok = true;
+  out.message = '没有可送礼的直播间（房间内没有其他用户）';
+  return out;
+}
+
 // ========= 喵喵代理人（蒸蒸茶馆 → 来养猫!）· 派遣 =========
 // 状态：idle（可派遣）→ out（游历中 dispatching=true）→ 结束后 rewardPending=true
 // 每日按「故事数」限次：1/3/6/12 小时 = 1/2/3/4 个故事，上限 4 个；派遣同时消耗积分。
@@ -2255,6 +2580,11 @@ async function processAccount(account) {
     await sleep(500);
     result.guild = await runGuildTask(apiXh, account);
 
+    // 语聊直播间：给他人送互动道具（每日赚币「语音聊天室送互动道具」任务）
+    // 必须排在每日赚币之前：送完道具后任务变成可领取，紧接着的 runCoinTask 才能领到
+    await sleep(500);
+    result.voiceChat = await runVoiceChatTask(apiXh, account);
+
     // 赚社区币 · 每日赚币领取（真正最后一步）
     await sleep(500);
     result.coin = await runCoinTask(apiXh, account);
@@ -2340,6 +2670,12 @@ function generateSummary(results) {
       if (c.claimed) summary += `  每日赚币: ✅ 领取 ${c.claimed}/${c.claimable} 个, +${c.coin} 社区币\n`;
       else summary += `  每日赚币: ${c.message || '无待领取'}\n`;
     }
+    if (r.voiceChat) {
+      const v = r.voiceChat;
+      if (v.sent) summary += `  语聊送礼: ✅ ${v.message}\n`;
+      else if (v.ok) summary += `  语聊送礼: ℹ️ ${v.message}\n`;
+      else summary += `  语聊送礼: ⚠️ ${v.message || '未执行'}\n`;
+    }
     if (r.pet) {
       const p = r.pet;
       if (p.fed) summary += `  喵喵喂食: ✅ ${p.fedMessage}\n`;
@@ -2419,4 +2755,4 @@ if (require.main === module) {
   main().catch(e => { console.error('❌ 脚本执行失败:', e); process.exit(1); });
 }
 
-module.exports = { main, _internal: { CONFIG, createRequestInstance, createAppInstance, getAccountsFromEnv, extractQuizQuestions, normalizeH5Body, decryptH5Payload, postDailyComment, runGuildTask, runCoinTask, runHeatTask, runQuizTask, checkAppToken, buildBullshitEssay, makeDailyPostTitle, executePostTask, executePetTask, getPetStatus, feedCatFood, doWelfareSignIn, runFishPondTask, runShopExchangeTask, runPetAchievementTask } };
+module.exports = { main, _internal: { CONFIG, createRequestInstance, createAppInstance, getAccountsFromEnv, extractQuizQuestions, normalizeH5Body, decryptH5Payload, postDailyComment, runGuildTask, runCoinTask, runHeatTask, runQuizTask, checkAppToken, buildBullshitEssay, makeDailyPostTitle, executePostTask, executePetTask, getPetStatus, feedCatFood, doWelfareSignIn, runFishPondTask, runShopExchangeTask, runPetAchievementTask, runVoiceChatTask, voiceRoomSendGift } };
