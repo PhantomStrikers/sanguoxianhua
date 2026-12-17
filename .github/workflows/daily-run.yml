@@ -5,11 +5,19 @@ on:
     # GitHub Actions 的 cron 只按 UTC 解析，没有 timezone 字段（写了也会被忽略）。
     # 下面四个点换算成北京时间（Asia/Shanghai）分别是：
     #   06:11、09:11、11:11、13:11
+    # 通知任务也复用这四个时间点：一天成功执行一次后，后续执行会自动跳过。
     - cron: '11 22 * * *'   # 22:11 UTC（前一天）= 06:11 北京时间
     - cron: '11 1 * * *'    # 01:11 UTC = 09:11 北京时间
     - cron: '11 3 * * *'    # 03:11 UTC = 11:11 北京时间
     - cron: '11 5 * * *'    # 05:11 UTC = 13:11 北京时间
   workflow_dispatch:   # 允许手动触发，方便测试
+
+permissions:
+  contents: read
+
+concurrency:
+  group: daily-sanguosha
+  cancel-in-progress: false
 
 jobs:
   run-script:
@@ -21,7 +29,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '18'          # 或 '16'、'20'
+          node-version: '20'
 
       - name: Install dependencies
         run: npm install                     # 如果使用 package-lock.json，推荐 npm ci
@@ -33,3 +41,45 @@ jobs:
           # 多轮运行也只会评一条，所以这里固定开启。
           SGS_COMMENT: '1'
         run: node sanguosha.js          # 如果脚本文件名不同，请自行调整
+
+  notify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write # 需要提交 .state/ 下的游标
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # 状态提交前要 rebase，需要完整历史
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      # 不需要 npm install：脚本只用 Node 内置 fetch
+      - name: Push answer & activation codes
+        env:
+          SERVERCHAN_KEY: ${{ secrets.SERVERCHAN_KEY }}
+          PUSHPLUS_TOKEN: ${{ secrets.PUSHPLUS_TOKEN }}
+          WXPUSHER_SPT: ${{ secrets.WXPUSHER_SPT }}
+          WXPUSHER_TOKEN: ${{ secrets.WXPUSHER_TOKEN }}
+          WXPUSHER_UID: ${{ secrets.WXPUSHER_UID }}
+          WECOM_WEBHOOK: ${{ secrets.WECOM_WEBHOOK }}
+        run: node notify.js
+
+      # 即使推送失败也提交已写入的游标，避免下次重复推同一条
+      - name: Commit state
+        if: always()
+        run: |
+          if git status --porcelain .state | grep -q .; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add .state
+            git commit -m "chore(state): 更新提醒状态 [skip ci]"
+            git pull --rebase --autostash
+            git push
+          else
+            echo "状态无变化，不提交"
+          fi

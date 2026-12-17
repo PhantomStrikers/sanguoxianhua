@@ -12,7 +12,7 @@
  * 状态文件：.state/activation.json，形如 {"lastId": 669}
  *   - 首次运行（没有状态文件）：只建立基线，不推送历史条目；
  *   - 推送成功后才写状态，推送失败下次会重试，不会漏码；
- *   - 由 .github/workflows/daily-notify.yml 自动提交状态。
+ *   - 由 .github/workflows/daily-run.yml 的 notify job 自动提交状态。
  *
  * 用法：
  *   node notify-code.js             抓取并推送新码
