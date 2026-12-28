@@ -2205,8 +2205,10 @@ async function executePetTask(actInstance, account) {
 }
 
 // ========= 喵喵成就任务（日常/月常）领取 + 每日「对话」 =========
-// 每日登录奖励：GET popup 时服务端「内部惰性发放」每日 +30 积分与食物道具。
-// 用户不打开 APP 时没人调这个接口，积分/道具就领不到；每日喂食任务的进度也一直不结算。
+// 每日登录「弹窗」：GET popup 只返回今日礼物清单和 shouldPopup，POST notified 只是标记已告知。
+// 实测它不会让 points/balance 立刻 +30——popup 后聊天仍提示「积分不够啦」；
+// 真正的「每日登录 +30」只在用户打开 APP 时入账。所以这里只走弹窗/告知流程，
+// 聊天前必须单独查 points/balance，余额不够就跳过，等后续运行再补。
 async function collectPetDailyReward(account) {
   const out = { ok: false, granted: false, items: 0, message: '' };
   const h5 = createPetH5Instance(account);
@@ -2226,7 +2228,7 @@ async function collectPetDailyReward(account) {
     out.items = items.reduce((n, it) => n + Number(it.quantity || 0), 0);
     if (out.granted) {
       const text = items.map(it => `${it.name}×${it.quantity ?? 1}`).join('、');
-      log('success', `喵喵每日登录：+30 积分${text ? `，${text}` : ''}`, account.name);
+      log('info', `喵喵每日登录弹窗：${text || '今日奖励'}（shouldPopup）`, account.name);
       // 标记当日奖励已告知，避免 APP 里再次弹窗（失败不影响已发奖励）
       await h5.request({
         url: CONFIG.PET_ACHIEVEMENT.DAILY_REWARD_NOTIFIED_PATH,
@@ -2273,6 +2275,9 @@ async function sendPetChatMessage(h5, account, message) {
     try { deltas.push(JSON.parse(`"${m[1]}"`)); } catch (_) { deltas.push(m[1]); }
   }
   const reply = deltas.join('').replace(/\s+/g, ' ').trim();
+  if (/积分不够|去攒点积分/.test(reply)) {
+    throw new Error(reply.slice(0, 60));
+  }
   return reply.slice(0, 60);
 }
 
@@ -2310,26 +2315,39 @@ async function runPetAchievementTask(account) {
       need = Math.max(need, targetPerDay - done);
       need = Math.min(need, CONFIG.PET_ACHIEVEMENT.MAX_CHAT_PER_RUN);
       if (need > 0) {
-        log('info', `喵喵对话：今日 ${done}/${target}，本次补 ${need} 条...`, account.name);
-        // 单条失败不直接放弃：失败后 1.5 秒重试，最多多试 2 次，仍失败就留给下一轮
-        let attempts = 0;
-        const maxAttempts = need + 2;
-        while (out.chatted < need && attempts < maxAttempts) {
-          const line = CONFIG.PET_ACHIEVEMENT.CHAT_LINES[attempts % CONFIG.PET_ACHIEVEMENT.CHAT_LINES.length];
-          attempts += 1;
-          try {
-            const reply = await sendPetChatMessage(h5, account, line);
-            out.chatted += 1;
-            log('success', `喵喵对话：我说「${line}」${reply ? `，阿侬回「${reply}…」` : ''}`, account.name);
-          } catch (err) {
-            log('warning', `喵喵对话失败（第 ${attempts}/${maxAttempts} 次尝试）：${err.message}`, account.name);
-            if (attempts >= maxAttempts) break;
-            await sleep(1500);
-          }
-          await sleep(1800 + Math.floor(Math.random() * 1200));
+        let petPoints = null;
+        try {
+          const ptsRes = await requestWithRetry(h5, 'get', CONFIG.PET.POINTS_PATH, { gameId: CONFIG.PET_ACHIEVEMENT.GAME_ID });
+          const ptsBody = normalizeH5Body(ptsRes.data);
+          if (isH5Ok(ptsBody)) petPoints = Number((ptsBody.data || {}).balance || 0);
+        } catch (err) {
+          log('warning', `喵喵对话：积分查询失败：${err.message}`, account.name);
         }
-        if (out.chatted < need) {
-          log('warning', `喵喵对话：只成功 ${out.chatted}/${need} 条，剩余留给下一轮补`, account.name);
+        if (petPoints === 0) {
+          log('warning', '喵喵对话：积分不足（0），本轮跳过，等积分到账后由后续运行补', account.name);
+        } else {
+          if (petPoints !== null) need = Math.min(need, petPoints);
+          log('info', `喵喵对话：今日 ${done}/${target}，本次补 ${need} 条...`, account.name);
+          // 单条失败不直接放弃：失败后 1.5 秒重试，最多多试 2 次，仍失败就留给下一轮
+          let attempts = 0;
+          const maxAttempts = need + 2;
+          while (out.chatted < need && attempts < maxAttempts) {
+            const line = CONFIG.PET_ACHIEVEMENT.CHAT_LINES[attempts % CONFIG.PET_ACHIEVEMENT.CHAT_LINES.length];
+            attempts += 1;
+            try {
+              const reply = await sendPetChatMessage(h5, account, line);
+              out.chatted += 1;
+              log('success', `喵喵对话：我说「${line}」${reply ? `，阿侬回「${reply}…」` : ''}`, account.name);
+            } catch (err) {
+              log('warning', `喵喵对话失败（第 ${attempts}/${maxAttempts} 次尝试）：${err.message}`, account.name);
+              if (attempts >= maxAttempts) break;
+              await sleep(1500);
+            }
+            await sleep(1800 + Math.floor(Math.random() * 1200));
+          }
+          if (out.chatted < need) {
+            log('warning', `喵喵对话只成功 ${out.chatted}/${need} 条，剩余留给下一轮补`, account.name);
+          }
         }
       }
     }
