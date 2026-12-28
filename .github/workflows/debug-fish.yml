@@ -1,0 +1,52 @@
+name: Debug Fish API
+
+on:
+  workflow_dispatch:
+    inputs:
+      task:
+        description: swagger | call
+        required: false
+        default: swagger
+      filter:
+        description: swagger path regex
+        required: false
+        default: fish|bubble|reward|week|weekend|exchange
+      path:
+        description: path to print detail / call
+        required: false
+        default: ''
+      method:
+        description: HTTP method for call
+        required: false
+        default: GET
+      body:
+        description: query params or JSON body for call
+        required: false
+        default: ''
+      filter2:
+        description: unused
+        required: false
+        default: ''
+
+jobs:
+  debug:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: npm install
+        run: npm install
+      - name: Probe
+        env:
+          SGS_TOKENS: ${{ secrets.SGS_TOKENS }}
+          DBG_TASK: ${{ inputs.task }}
+          DBG_FILTER: ${{ inputs.filter }}
+          DBG_PATH: ${{ inputs.path }}
+          DBG_METHOD: ${{ inputs.method }}
+          DBG_BODY: ${{ inputs.body }}
+        run: node tools/debug-fish.js
