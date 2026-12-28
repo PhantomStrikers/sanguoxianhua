@@ -34,6 +34,8 @@
  *   SGS_COMMENT_FORCE=1   忽略"今天已评论"的记录，强制再发一次
  *   SGS_COIN=0            关闭「赚社区币-每日赚币」领取（默认开启，放在流程最后一步）
  *   SGS_POST=0            关闭每日发帖（默认开启；APP 模式专用，一天一帖，板块闲言闲语）
+ *   SGS_POST_INTERVAL_MS=65000  刚评论完到发帖的最小间隔，避开「操作太快了, 休息一下吧」频率限制
+ *   SGS_POST_RETRY_WAIT_MS=60000  发帖被限流后每次重试前等待的毫秒数（最多重试 2 次）
  *   SGS_PET=0             关闭喵喵代理人（默认开启；排在每日赚币之后：喂猫粮 + 带食物派遣 + 领派遣奖励）
  *   SGS_VOICE=0           关闭语聊直播间送互动道具（默认开启；排在每日赚币之前，没有直播间/房内只有自己时自动跳过）
  *   SGS_FISH_REWARD=0     关闭咸鱼百市「奖励」每周兑换（默认开启：200 冒泡值换礼盒 + 100 冒泡值换 2500 咸豆）
@@ -145,6 +147,11 @@ const CONFIG = {
     LABEL_NAME: '闲言闲语',
     TITLE_PREFIX: '今日水贴',
     MIN_CHARS: 120,           // 生成文案不足时再补一段，避免被判空/过短
+    // 评论和发帖共用服务端的发帖频率限制：评论后 26~37 秒内发帖必报「操作太快了, 休息一下吧」。
+    // 本轮刚评论过就至少隔这么久再发帖；仍被限流时再等 RATE_LIMIT_WAIT_MS 重试。
+    MIN_INTERVAL_AFTER_COMMENT_MS: Number(process.env.SGS_POST_INTERVAL_MS || 65000),
+    RATE_LIMIT_RETRY: 2,
+    RATE_LIMIT_WAIT_MS: Number(process.env.SGS_POST_RETRY_WAIT_MS || 60000),
     ONCE_PER_DAY: true,
     CACHE_FILE: path.join(__dirname, '.post-cache.json')
   },
@@ -942,27 +949,49 @@ async function executePostTask(apiXhInstance, account, taskInfo) {
   log('info', `执行发帖任务：《${title}》 ${content.length} 字，板块 ${CONFIG.POST.LABEL_NAME}`, account.name);
 
   try {
-    const res = await requestWithRetry(apiXhInstance, 'post', CONFIG.POST.SEND_PATH, {
-      title,
-      content: richContent,
-      labelId: CONFIG.POST.LABEL_ID,
-      gameId: Number(CONFIG.GAME_ID)
-    });
-    const code = res.data?.code;
-    result.code = code;
-    if (code === 1000) {
-      result.ok = true;
-      result.message = '发布成功';
-      cache[account.name] = today;
-      writeJsonCache(CONFIG.POST.CACHE_FILE, cache);
-      log('success', `发帖成功：《${title}》`, account.name);
-    } else if (code === 1023) {
-      // 等级/时段限流：多半是今天已经发过。不写本地缓存，留待下次运行再试（任务状态才是准的）
-      result.message = res.data?.message || '发帖数量已达上限';
-      log('info', `发帖跳过：${result.message}`, account.name);
-    } else {
+    for (let attempt = 0; attempt <= CONFIG.POST.RATE_LIMIT_RETRY; attempt++) {
+      const res = await requestWithRetry(apiXhInstance, 'post', CONFIG.POST.SEND_PATH, {
+        title,
+        content: richContent,
+        labelId: CONFIG.POST.LABEL_ID,
+        gameId: Number(CONFIG.GAME_ID)
+      });
+      const code = res.data?.code;
+      result.code = code;
+      if (code === 1000) {
+        result.ok = true;
+        result.message = '发布成功';
+        cache[account.name] = today;
+        writeJsonCache(CONFIG.POST.CACHE_FILE, cache);
+        log('success', `发帖成功：《${title}》`, account.name);
+        break;
+      }
+      if (code === 1023) {
+        // 等级/时段限流：多半是今天已经发过。不写本地缓存，留待下次运行再试（任务状态才是准的）
+        result.message = res.data?.message || '发帖数量已达上限';
+        log('info', `发帖跳过：${result.message}`, account.name);
+        break;
+      }
       result.message = res.data?.message || `接口返回 code ${code}`;
+      // 评论后过早发帖会被限流（「操作太快了, 休息一下吧」）：等一会儿重试，别把每天第一轮白白浪费
+      if (attempt < CONFIG.POST.RATE_LIMIT_RETRY && /操作太快|休息一下|操作频繁|稍后再试/.test(String(result.message))) {
+        log('info', `发帖被限流：${result.message}，${Math.round(CONFIG.POST.RATE_LIMIT_WAIT_MS / 1000)} 秒后重试（${attempt + 1}/${CONFIG.POST.RATE_LIMIT_RETRY}）`, account.name);
+        await sleep(CONFIG.POST.RATE_LIMIT_WAIT_MS);
+        // 等待期间别处可能已经发过了：重试前复查任务状态，已完成就不重发
+        try {
+          const retryAnalysis = analyzeTasks(await getTaskList(apiXhInstance, account));
+          const retryTask = pickDailyTask(retryAnalysis, CONFIG.KEY_TASKS.POST_1, CONFIG.KEY_TASKS.POST_RE);
+          if (retryTask && retryTask.status >= CONFIG.TASK_STATUS.COMPLETED) {
+            result.ok = true;
+            result.message = '今日已发过（任务已完成）';
+            log('info', '发帖任务已完成，取消重试', account.name);
+            break;
+          }
+        } catch (_) { /* 查询失败就照常重试 */ }
+        continue;
+      }
       log('warning', `发帖失败：${result.message}`, account.name);
+      break;
     }
   } catch (err) {
     result.message = err.message;
@@ -1316,7 +1345,7 @@ function writeCommentCache(postId) {
 }
 
 async function postDailyComment({ apiXh, forum }, account, postIds = []) {
-  const result = { ok: false, postId: null, text: CONFIG.COMMENT.TEXT, message: '' };
+  const result = { ok: false, postId: null, text: CONFIG.COMMENT.TEXT, message: '', posted: false, postedAt: 0 };
   if (!CONFIG.COMMENT.ENABLED) { result.message = '已关闭'; return result; }
   if (!postIds.length) { result.message = '没有可用帖子'; return result; }
 
@@ -1364,6 +1393,8 @@ async function postDailyComment({ apiXh, forum }, account, postIds = []) {
       const body = res.data || {};
       if (body.code === 1000) {
         result.ok = true;
+        result.posted = true;
+        result.postedAt = Date.now();
         writeCommentCache(postId);
         log('success', `评论成功：帖子 ${postId} ← 「${CONFIG.COMMENT.TEXT}」`, account.name);
       } else {
@@ -1392,6 +1423,8 @@ async function postDailyComment({ apiXh, forum }, account, postIds = []) {
     }
     if (body && body.code === 0) {
       result.ok = true;
+      result.posted = true;
+      result.postedAt = Date.now();
       writeCommentCache(postId);
       log('success', `评论成功：帖子 ${postId} ← 「${CONFIG.COMMENT.TEXT}」`, account.name);
     } else {
@@ -2644,6 +2677,17 @@ async function processAccount(account) {
     }
     if (shareTask) {
       result.dailyResults.push(...await executeShareTask(apiXh, account, shareTask));
+    }
+
+    // 评论后服务端会限制短时间内的发帖（「操作太快了, 休息一下吧」）：
+    // 每天第一轮刚评论过时，隔够时间再发帖，避免每日发帖任务 0/1、白白少领 100 咸豆。
+    if (result.comment && result.comment.posted) {
+      const sinceComment = Date.now() - (result.comment.postedAt || Date.now());
+      const waitMs = CONFIG.POST.MIN_INTERVAL_AFTER_COMMENT_MS - sinceComment;
+      if (waitMs > 0) {
+        log('info', `本轮刚发过评论，等待 ${Math.ceil(waitMs / 1000)} 秒再发帖，避开频率限制`, account.name);
+        await sleep(waitMs);
+      }
     }
 
     // 每日发帖（咸豆「每日发表图文帖/视频帖1次」）：只有 APP 模式能发，一天一帖
