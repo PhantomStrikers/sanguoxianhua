@@ -36,6 +36,7 @@
  *   SGS_POST=0            关闭每日发帖（默认开启；APP 模式专用，一天一帖，板块闲言闲语）
  *   SGS_PET=0             关闭喵喵代理人（默认开启；排在每日赚币之后：喂猫粮 + 带食物派遣 + 领派遣奖励）
  *   SGS_VOICE=0           关闭语聊直播间送互动道具（默认开启；排在每日赚币之前，没有直播间/房内只有自己时自动跳过）
+ *   SGS_FISH_REWARD=0     关闭咸鱼百市「奖励」每周兑换（默认开启：200 冒泡值换礼盒 + 100 冒泡值换 2500 咸豆）
  */
 
 const axios = require('axios');
@@ -228,6 +229,28 @@ const CONFIG = {
     BUBBLE_PATH: '/user/fishPond/claimDailyBubbleValue', // POST {gameId,pondId} 领冒泡值
     POND_ID: 1,
     GAME_ID: 2
+  },
+
+  // ===== 咸鱼百市 · 奖励（冒泡值商城，每周限兑）=====
+  // H5 页面：/h5/ocean/wishing-wall/mall（title「奖励」）复用 card/shop 接口，但 gameId=27、货币是冒泡值。
+  //   余额 POST /user/coinLogs/userCoinLogInfo {gameId:27, findType:0} → data.totalCoin
+  //   分类 GET /card/shop/v2/channel/list?gameId=27&channel=2 → goodTypeJson（游戏道具 3 / 武将&皮肤 1 / 咸豆 10）
+  //   列表 GET /card/shop/list?gameId=27&channelId=2&exchangeType=…
+  //   兑换 POST /card/shop/buy {goodId, gameId:27, num:1}（返回 1000 即成功，实物走游戏内邮件）
+  // 两个商品都是「每周限 1 次」（weekLimitNum=1, weekNum 为本周已兑次数）：
+  //   · 200 冒泡值换 2 个礼盒 —— 当前「狂欢礼盒*2」(id 1471)，名字随活动轮换，按 价格 200 + 周限购 + 名称含「礼盒」匹配；
+  //   · 100 冒泡值换 2500 咸豆 —— 「咸豆*2500」(id 1473)，按 价格 100 + 名称含「咸豆」匹配。
+  FISH_REWARD: {
+    ENABLED: (process.env.SGS_FISH_REWARD ?? '1') !== '0',
+    LIST_PATH: '/card/shop/list',
+    BUY_PATH: '/card/shop/buy',
+    COIN_INFO_PATH: '/user/coinLogs/userCoinLogInfo',
+    GAME_ID: 27,
+    CHANNEL_ID: 2,
+    TARGETS: [
+      { key: 'gift', label: '礼盒', exchangeType: 3, price: 200, keyword: '礼盒' },
+      { key: 'bean', label: '咸豆', exchangeType: 10, price: 100, keyword: '咸豆' }
+    ]
   },
 
   // ===== 签到福利 · 兑换中心（咸豆商城）=====
@@ -2391,6 +2414,85 @@ async function runFishPondTask(apiXhInstance, account) {
   return out;
 }
 
+// ========= 咸鱼百市 · 奖励（冒泡值商城，每周限兑） =========
+// 「首页-签到福利-咸鱼百市-奖励」页（/h5/ocean/wishing-wall/mall）的后端与兑换中心共用
+// /card/shop 接口，但 gameId=27、货币是冒泡值。两个商品都每周限 1 次，礼盒名称会轮换。
+async function runFishRewardExchangeTask(apiXhInstance, account) {
+  const out = { ok: false, bought: 0, spent: 0, coin: 0, items: [], message: '', failed: 0 };
+  const messages = [];
+  if (!CONFIG.FISH_REWARD.ENABLED) { out.ok = true; out.message = '已关闭'; return out; }
+  try {
+    log('info', '咸鱼百市-奖励：检查每周礼盒/咸豆兑换...', account.name);
+    const coinRes = await requestWithRetry(apiXhInstance, 'post', CONFIG.FISH_REWARD.COIN_INFO_PATH, {
+      gameId: CONFIG.FISH_REWARD.GAME_ID,
+      findType: 0
+    });
+    const coinBody = coinRes.data || {};
+    if (coinBody.code !== 1000) throw new Error(coinBody.message || `冒泡值查询失败（${coinBody.code}）`);
+    let balance = Number((coinBody.data || {}).totalCoin ?? 0);
+    out.coin = balance;
+
+    for (const target of CONFIG.FISH_REWARD.TARGETS) {
+      try {
+        const listRes = await requestWithRetry(apiXhInstance, 'get', CONFIG.FISH_REWARD.LIST_PATH, {
+          channelId: CONFIG.FISH_REWARD.CHANNEL_ID,
+          gameId: CONFIG.FISH_REWARD.GAME_ID,
+          exchangeType: target.exchangeType
+        });
+        const listBody = listRes.data || {};
+        if (listBody.code !== 1000) throw new Error(listBody.message || `列表失败（${listBody.code}）`);
+        const list = Array.isArray(listBody.data) ? listBody.data : [];
+        const weekly = list.filter(x => Number(x.price) === target.price && (Number(x.weekLimitNum) || 0) > 0);
+        const good = weekly.find(x => String(x.name || '').includes(target.keyword))
+          || weekly[0]
+          || list.find(x => Number(x.price) === target.price && String(x.name || '').includes(target.keyword));
+        if (!good) { messages.push(`${target.label}: 没找到 ${target.price} 冒泡值的商品`); continue; }
+        const name = good.name || target.label;
+        const price = Number(good.price) || target.price;
+        const weekLimit = Number(good.weekLimitNum) || 0;
+        const weekNum = Number(good.weekNum) || 0;
+        if (Number(good.stock) <= 0) { messages.push(`${name}: 库存不足`); continue; }
+        if (weekLimit > 0 && weekNum >= weekLimit) { messages.push(`${name}: 本周已兑换`); continue; }
+        const totalLimit = Number(good.totalLimitNum) || 0;
+        if (totalLimit > 0 && (Number(good.totalNum) || 0) >= totalLimit) { messages.push(`${name}: 已达总限购`); continue; }
+        if (balance < price) { messages.push(`${name}: 冒泡值不足（${balance}/${price}）`); continue; }
+        await sleep(600);
+        const buyRes = await requestWithRetry(apiXhInstance, 'post', CONFIG.FISH_REWARD.BUY_PATH, {
+          goodId: good.id,
+          gameId: CONFIG.FISH_REWARD.GAME_ID,
+          num: 1
+        });
+        const buyBody = buyRes.data || {};
+        if (buyBody.code === 1000) {
+          balance -= price;
+          out.bought += 1;
+          out.spent += price;
+          out.coin = balance;
+          out.items.push({ id: good.id, name, price });
+          messages.push(`兑换 ${name}（-${price} 冒泡值）`);
+          log('success', `咸鱼百市奖励: 兑换 ${name}，-${price} 冒泡值（余 ${balance}）`, account.name);
+        } else {
+          out.failed += 1;
+          messages.push(`${name}: ${buyBody.message || `兑换失败（${buyBody.code}）`}`);
+          log('warning', `咸鱼百市奖励: 兑换 ${name} 失败: ${buyBody.message || buyBody.code}`, account.name);
+        }
+      } catch (e) {
+        out.failed += 1;
+        messages.push(`${target.label}: ${e.message}`);
+        log('warning', `咸鱼百市奖励: ${target.label} 处理失败: ${e.message}`, account.name);
+      }
+    }
+    out.ok = out.failed === 0;
+    out.message = messages.join('；') || '没有可兑换商品';
+    if (!out.bought) log('info', `咸鱼百市奖励: ${out.message}`, account.name);
+  } catch (err) {
+    out.ok = false;
+    out.message = err.message;
+    log('warning', `咸鱼百市奖励失败: ${err.message}`, account.name);
+  }
+  return out;
+}
+
 // ========= 兑换中心（咸豆商城）每日礼盒 =========
 // 每日兑换区第一件是 800 咸豆的礼盒，每天限 1 件；兑换后用 dayNum 判断避免重复。
 async function runShopExchangeTask(apiXhInstance, account) {
@@ -2601,6 +2703,10 @@ async function processAccount(account) {
     await sleep(500);
     result.fish = await runFishPondTask(apiXh, account);
 
+    // 咸鱼百市-奖励：每周用冒泡值兑换 2 个礼盒（200）和 2500 咸豆（100）各一次
+    await sleep(500);
+    result.fishReward = await runFishRewardExchangeTask(apiXh, account);
+
     // 兑换中心：每日 800 咸豆礼盒（首页-签到福利-兑换中心）
     await sleep(500);
     result.shop = await runShopExchangeTask(apiXh, account);
@@ -2714,6 +2820,12 @@ function generateSummary(results) {
       else if (f.ok) summary += `  咸鱼百市: ℹ️ ${f.message}${bubble}\n`;
       else summary += `  咸鱼百市: ⚠️ ${f.message || '未执行'}\n`;
     }
+    if (r.fishReward) {
+      const fr = r.fishReward;
+      if (fr.bought) summary += `  咸鱼百市奖励: ✅ ${fr.message}\n`;
+      else if (fr.ok) summary += `  咸鱼百市奖励: ℹ️ ${fr.message}\n`;
+      else summary += `  咸鱼百市奖励: ⚠️ ${fr.message || '未执行'}\n`;
+    }
     if (r.shop) {
       const s = r.shop;
       if (s.bought) summary += `  兑换中心: ✅ ${s.message}\n`;
@@ -2755,4 +2867,4 @@ if (require.main === module) {
   main().catch(e => { console.error('❌ 脚本执行失败:', e); process.exit(1); });
 }
 
-module.exports = { main, _internal: { CONFIG, createRequestInstance, createAppInstance, getAccountsFromEnv, extractQuizQuestions, normalizeH5Body, decryptH5Payload, postDailyComment, runGuildTask, runCoinTask, runHeatTask, runQuizTask, checkAppToken, buildBullshitEssay, makeDailyPostTitle, executePostTask, executePetTask, getPetStatus, feedCatFood, doWelfareSignIn, runFishPondTask, runShopExchangeTask, runPetAchievementTask, runVoiceChatTask, voiceRoomSendGift } };
+module.exports = { main, _internal: { CONFIG, createRequestInstance, createAppInstance, getAccountsFromEnv, extractQuizQuestions, normalizeH5Body, decryptH5Payload, postDailyComment, runGuildTask, runCoinTask, runHeatTask, runQuizTask, checkAppToken, buildBullshitEssay, makeDailyPostTitle, executePostTask, executePetTask, getPetStatus, feedCatFood, doWelfareSignIn, runFishPondTask, runFishRewardExchangeTask, runShopExchangeTask, runPetAchievementTask, runVoiceChatTask, voiceRoomSendGift } };
