@@ -37,6 +37,7 @@
  *   SGS_POST_INTERVAL_MS=65000  刚评论完到发帖的最小间隔，避开「操作太快了, 休息一下吧」频率限制
  *   SGS_POST_RETRY_WAIT_MS=60000  发帖被限流后每次重试前等待的毫秒数（最多重试 2 次）
  *   SGS_PET=0             关闭喵喵代理人（默认开启；排在每日赚币之后：喂猫粮 + 带食物派遣 + 领派遣奖励）
+ *   SGS_PET_SOCIAL=0      关闭喵喵「手账」相邀派遣/领取被邀故事（默认开启）
  *   SGS_VOICE=0           关闭语聊直播间送互动道具（默认开启；排在每日赚币之前，没有直播间/房内只有自己时自动跳过）
  *   SGS_FISH_REWARD=0     关闭咸鱼百市「奖励」每周兑换（默认开启：200 冒泡值换礼盒 + 100 冒泡值换 2500 咸豆）
  */
@@ -223,6 +224,25 @@ const CONFIG = {
       '陪我聊两句吧，今天有什么新鲜事吗？',
       '晚上好呀，今天辛苦啦，早点休息～'
     ],
+    GAME_ID: 2
+  },
+
+  // ===== 喵喵「手账」：相邀派遣 + 领取被邀故事 =====
+  // H5「喵的手账」/h5/ai-pet/circle【新的朋友】：
+  //   GET  circle/friends        推荐卡 recommend（可邀请对象）/ invite（被邀派遣通知）
+  //   GET  invite/quota          是否可相邀（每次 5 积分；被邀方每日也有次数上限）
+  //   POST invite/dispatch       发起相邀派遣（10 分钟返回；计入日常任务 57 一次）
+  //   POST invite/story/claim    被邀方获取故事（3 积分；月常任务 58/59 各 +1）
+  // 同一时间只能有一次派遣在途，所以每轮最多发起 1 次相邀，下一轮等喵返回后再做第二次。
+  PET_SOCIAL: {
+    ENABLED: (process.env.SGS_PET_SOCIAL ?? '1') !== '0',
+    FRIENDS_PATH: '/act/v1/pet/circle/friends',
+    QUOTA_PATH: '/act/v1/pet/invite/quota',
+    INVITE_PATH: '/act/v1/pet/invite/dispatch',
+    STORY_CLAIM_PATH: '/act/v1/pet/invite/story/claim',
+    DAILY_INVITE_TASK_ID: 57,
+    INVITE_PER_DAY: 2,
+    STORY_CLAIM_COST: 3,
     GAME_ID: 2
   },
 
@@ -2026,15 +2046,22 @@ function formatDuration(seconds) {
   return h ? `${h} 小时${m ? ` ${m} 分` : ''}` : `${m} 分`;
 }
 
-async function claimPetReward(actInstance, account) {
-  const res = await requestWithRetry(actInstance, 'post', CONFIG.PET.CLAIM_PATH, {});
+async function claimPetReward(actInstance, account, missionId) {
+  // missionId 可选：不传时服务端领取最早一条待领记录；相邀派遣结束后必须带上该次 missionId，
+  // 否则会返回「暂无可领取奖励」（实测 2026-12-28，invite missionId=120420）。
+  const payload = missionId ? { missionId } : {};
+  const res = await requestWithRetry(actInstance, 'post', CONFIG.PET.CLAIM_PATH, payload);
   const body = normalizeH5Body(res.data);
   if (!isH5Ok(body)) return { claimed: false, message: (body && (body.message || body.msg)) || '领取失败' };
   const data = body.data || {};
-  const items = Array.isArray(data.rewardItems) ? data.rewardItems : [];
+  const items = Array.isArray(data.items) ? data.items : (Array.isArray(data.rewardItems) ? data.rewardItems : []);
   const names = items.map(i => `${i.name || i.itemName || '道具'}x${i.quantity || i.count || 1}`);
+  if (Number(data.coin) > 0) names.push(`${data.coin} 社区币`);
+  if (Number(data.wood) > 0) names.push(`${data.wood} 木材`);
   if (Number(data.rewardCoin) > 0) names.push(`${data.rewardCoin} 积分`);
-  return { claimed: true, message: names.length ? `+${names.join('、')}` : '已领取' };
+  if (Number(data.rewardWood) > 0) names.push(`${data.rewardWood} 木材`);
+  const suffix = data.alreadyClaimed ? '（此前已领）' : '';
+  return { claimed: true, message: (names.length ? `+${names.join('、')}` : '已领取') + suffix };
 }
 
 async function getCatFoodBalance(actInstance, account) {
@@ -2108,7 +2135,7 @@ async function executePetTask(actInstance, account) {
     const finished = Boolean(status.rewardPending) ||
       (status.missionStatus && status.missionStatus !== 'idle' && !status.dispatching);
     if (finished) {
-      const claim = await claimPetReward(actInstance, account);
+      const claim = await claimPetReward(actInstance, account, status.missionId);
       if (claim.claimed) {
         result.claimed = claim.message;
         log('success', `喵喵代理人：领取派遣奖励 ${claim.message}`, account.name);
@@ -2250,7 +2277,7 @@ async function sendPetChatMessage(h5, account, message) {
 }
 
 async function runPetAchievementTask(account) {
-  const out = { ok: false, chatted: 0, claimed: 0, coin: 0, items: 0, points: 0, message: '' };
+  const out = { ok: false, chatted: 0, claimed: 0, coin: 0, items: 0, points: 0, wood: 0, catFood: 0, message: '' };
   if (!CONFIG.PET_ACHIEVEMENT.ENABLED) { out.ok = true; out.message = '已关闭'; return out; }
   if (account.mode !== 'app') { out.message = '仅 APP 模式可用'; return out; }
   const h5 = createPetH5Instance(account);
@@ -2335,12 +2362,16 @@ async function runPetAchievementTask(account) {
           for (const r of rewards) {
             if (r.type === 'COIN') out.coin += Number(r.amount || 0);
             else if (r.type === 'POINTS') out.points += Number(r.amount || 0);
+            else if (r.type === 'WOOD') out.wood += Number(r.amount || 0);
+            else if (r.type === 'CAT_FOOD') out.catFood += Number(r.amount || 0);
             else out.items += Number(r.quantity || 0);
           }
           const parts = [];
           if (rewards.some(r => r.type === 'COIN')) parts.push(`+${rewards.filter(r => r.type === 'COIN').reduce((n, r) => n + Number(r.amount || 0), 0)} 社区币`);
           if (rewards.some(r => r.type === 'POINTS')) parts.push(`+${rewards.filter(r => r.type === 'POINTS').reduce((n, r) => n + Number(r.amount || 0), 0)} 积分`);
-          if (rewards.some(r => r.type !== 'COIN' && r.type !== 'POINTS')) parts.push(`+${rewards.filter(r => r.type !== 'COIN' && r.type !== 'POINTS').reduce((n, r) => n + Number(r.quantity || 0), 0)} 道具`);
+          if (rewards.some(r => r.type === 'WOOD')) parts.push(`+${rewards.filter(r => r.type === 'WOOD').reduce((n, r) => n + Number(r.amount || 0), 0)} 木材`);
+          if (rewards.some(r => r.type === 'CAT_FOOD')) parts.push(`+${rewards.filter(r => r.type === 'CAT_FOOD').reduce((n, r) => n + Number(r.amount || 0), 0)} 猫粮`);
+          if (rewards.some(r => !['COIN', 'POINTS', 'WOOD', 'CAT_FOOD'].includes(r.type))) parts.push(`+${rewards.filter(r => !['COIN', 'POINTS', 'WOOD', 'CAT_FOOD'].includes(r.type)).reduce((n, r) => n + Number(r.quantity || 0), 0)} 道具`);
           log('success', `喵喵成就：领取「${task.name}」${parts.length ? ' ' + parts.join('、') : ''}`, account.name);
         } catch (err) {
           failCounts.set(task.taskId, (failCounts.get(task.taskId) || 0) + 1);
@@ -2397,6 +2428,143 @@ async function runPetAchievementTask(account) {
   } catch (err) {
     out.message = err.message;
     log('warning', `喵喵成就异常：${err.message}`, account.name);
+  }
+  return out;
+}
+
+// ========= 喵喵手账：领取被邀故事 + 相邀派遣 =========
+// 任务 57「今日邀请其他喵“相邀派遣”2次」；任务 58/59「本月在喵的手账获取故事」。
+// 被邀故事来自其他玩家发来的 invite 卡；script 不能凭空生成，只能每次把已有的卡领掉。
+async function getPetFriends(h5, account) {
+  const res = await requestWithRetry(h5, 'get', CONFIG.PET_SOCIAL.FRIENDS_PATH, {
+    gameId: CONFIG.PET_SOCIAL.GAME_ID,
+    pageSize: 100
+  });
+  const body = normalizeH5Body(res.data);
+  if (!isH5Ok(body)) throw new Error((body && (body.message || body.msg)) || '喵的手账好友列表获取失败');
+  return Array.isArray(body.data) ? body.data : [];
+}
+
+async function runPetSocialTask(account) {
+  const out = { ok: false, claimedStories: 0, invited: 0, message: '' };
+  if (!CONFIG.PET_SOCIAL.ENABLED) { out.ok = true; out.message = '已关闭（SGS_PET_SOCIAL=0）'; return out; }
+  if (account.mode !== 'app') { out.message = '仅 APP 模式可用'; return out; }
+  const h5 = createPetH5Instance(account);
+  try {
+    // 每日登录 +30 积分（与成就任务里的调用幂等）：先领了才有积分请喵/领故事
+    await collectPetDailyReward(account);
+
+    // ① 领取被邀故事：每篇 3 积分；一次领取会同时计入月常任务 58 和 59
+    let friends = await getPetFriends(h5, account);
+    const pending = friends.filter(c => c && c.cardType === 'invite' && c.storyClaimed !== true && c.inviteDispatchId);
+    if (pending.length) {
+      const ptsRes = await requestWithRetry(h5, 'get', CONFIG.PET.POINTS_PATH, { gameId: CONFIG.PET_SOCIAL.GAME_ID });
+      const ptsBody = normalizeH5Body(ptsRes.data);
+      let points = isH5Ok(ptsBody) ? Number((ptsBody.data || {}).balance || 0) : 0;
+      for (const card of pending) {
+        if (points < CONFIG.PET_SOCIAL.STORY_CLAIM_COST) {
+          log('info', `喵的手账：积分 ${points} 不够领故事（需 ${CONFIG.PET_SOCIAL.STORY_CLAIM_COST}），先跳过`, account.name);
+          break;
+        }
+        try {
+          const res = await requestWithRetry(h5, 'post', CONFIG.PET_SOCIAL.STORY_CLAIM_PATH, {
+            gameId: CONFIG.PET_SOCIAL.GAME_ID,
+            inviteDispatchId: card.inviteDispatchId
+          });
+          const body = normalizeH5Body(res.data);
+          if (!isH5Ok(body)) {
+            log('warning', `喵的手账：领取「${card.npcName || '喵'}」的故事失败：${(body && (body.message || body.msg)) || ''}`, account.name);
+            continue;
+          }
+          const data = body.data || {};
+          const cost = Number(data.costPoints ?? CONFIG.PET_SOCIAL.STORY_CLAIM_COST);
+          out.claimedStories += 1;
+          points = Number(data.balanceAfter != null ? data.balanceAfter : points - cost);
+          log('success', `喵的手账：领取「${card.npcName || '喵'}」的故事（-${cost} 积分，邂逅值 +${data.encounterValue ?? 0}，木材 +${data.wood ?? 0}）`, account.name);
+          await sleep(600);
+        } catch (err) {
+          log('warning', `喵的手账：领取故事异常 ${err.message}`, account.name);
+        }
+      }
+    } else {
+      log('info', '喵的手账：没有待领取的被邀故事', account.name);
+    }
+
+    // ② 相邀派遣：任务 57 今天未完成才做；每轮最多发起 1 次（10 分钟后返回，下一轮再邀下一位）
+    const tasks = await getPetAchievementTasks(h5, account);
+    const inviteTask = tasks.find(t => t.taskId === CONFIG.PET_SOCIAL.DAILY_INVITE_TASK_ID);
+    if (inviteTask) {
+      log('info', `喵的手账：相邀派遣今日 ${inviteTask.progress}/${inviteTask.targetCount}（${inviteTask.status}）`, account.name);
+    }
+    const needInvite = inviteTask && inviteTask.status !== 'CLAIMED' &&
+      Number(inviteTask.progress || 0) < Number(inviteTask.targetCount || CONFIG.PET_SOCIAL.INVITE_PER_DAY);
+    if (needInvite) {
+      let statusRes = await requestWithRetry(h5, 'post', CONFIG.PET.STATUS_PATH, { gameId: CONFIG.PET_SOCIAL.GAME_ID });
+      let statusBody = normalizeH5Body(statusRes.data);
+      let status = isH5Ok(statusBody) ? (statusBody.data || {}) : {};
+      // 上一段派遣已结束但奖励未领时先领掉，腾出喵来
+      if (status.rewardPending) {
+        const claim = await claimPetReward(h5, account, status.missionId);
+        log(claim.claimed ? 'success' : 'info',
+          claim.claimed ? `喵的手账：领取相邀派遣奖励 ${claim.message}` : `喵的手账：领取相邀派遣奖励失败（${claim.message}）`,
+          account.name);
+        await sleep(600);
+        statusRes = await requestWithRetry(h5, 'post', CONFIG.PET.STATUS_PATH, { gameId: CONFIG.PET_SOCIAL.GAME_ID });
+        statusBody = normalizeH5Body(statusRes.data);
+        status = isH5Ok(statusBody) ? (statusBody.data || {}) : {};
+      }
+      const busy = status.dispatching || (status.missionStatus && status.missionStatus !== 'idle') || status.rewardPending;
+      if (busy) {
+        log('info', `喵的手账：喵正在冒险（${status.missionStatus || status.dispatchType || '-'}，剩余 ${formatDuration(status.remainingDuration)}），这轮无法相邀`, account.name);
+      } else {
+        friends = await getPetFriends(h5, account);
+        const recommends = friends.filter(c => c && c.cardType === 'recommend' && c.targetUserId);
+        let invited = false;
+        for (const card of recommends) {
+          try {
+            const qRes = await requestWithRetry(h5, 'get', CONFIG.PET_SOCIAL.QUOTA_PATH, {
+              gameId: CONFIG.PET_SOCIAL.GAME_ID,
+              targetUserId: card.targetUserId
+            });
+            const qBody = normalizeH5Body(qRes.data);
+            if (!isH5Ok(qBody)) continue;
+            const quota = qBody.data || {};
+            if (!quota.canInvite) {
+              if (quota.blockReason) log('info', `喵的手账：不能邀请「${card.npcName || ''}」：${quota.blockReason}`, account.name);
+              continue;
+            }
+            const dRes = await requestWithRetry(h5, 'post', CONFIG.PET_SOCIAL.INVITE_PATH, {
+              gameId: CONFIG.PET_SOCIAL.GAME_ID,
+              targetUserId: card.targetUserId
+            });
+            const dBody = normalizeH5Body(dRes.data);
+            if (!isH5Ok(dBody)) {
+              log('warning', `喵的手账：相邀「${card.npcName || ''}」失败：${(dBody && (dBody.message || dBody.msg)) || ''}`, account.name);
+              continue;
+            }
+            const data = dBody.data || {};
+            out.invited += 1;
+            invited = true;
+            log('success', `喵的手账：已相邀「${card.npcName || ''}」一起冒险（-${quota.cost ?? 5} 积分，${data.endTime || ''} 返回）`, account.name);
+            await sleep(600);
+            break;
+          } catch (err) {
+            log('warning', `喵的手账：邀请「${card.npcName || ''}」异常 ${err.message}`, account.name);
+          }
+        }
+        if (!invited) log('info', '喵的手账：没有可以相邀的对象（推荐卡无可用次数或积分不足）', account.name);
+      }
+    }
+
+    out.ok = true;
+    out.message = [
+      out.claimedStories ? `领取 ${out.claimedStories} 个被邀故事` : '',
+      out.invited ? `相邀派遣 ${out.invited} 次` : ''
+    ].filter(Boolean).join('，') || '没有可领取的故事/可相邀的喵';
+    log('info', `喵的手账：${out.message}`, account.name);
+  } catch (err) {
+    out.message = err.message;
+    log('warning', `喵的手账异常：${err.message}`, account.name);
   }
   return out;
 }
@@ -2735,6 +2903,11 @@ async function processAccount(account) {
     await sleep(500);
     result.coin = await runCoinTask(apiXh, account);
 
+    // 喵喵手账：领取被邀故事（月常 58/59）+ 相邀派遣（日常 57）
+    // 要排在普通派遣之前：喵空闲时才能相邀，本轮相邀后 executePetTask 会看到「派遣中」并跳过普通派遣
+    await sleep(500);
+    result.petSocial = await runPetSocialTask(account);
+
     // 喵喵代理人派遣：必须排在每日赚币之后（前三个任务给的食物正是派遣要带的）
     await sleep(500);
     result.pet = await executePetTask(act, account);
@@ -2844,6 +3017,8 @@ function generateSummary(results) {
           const gains = [];
           if (pa.coin) gains.push(`+${pa.coin} 社区币`);
           if (pa.points) gains.push(`+${pa.points} 积分`);
+          if (pa.wood) gains.push(`+${pa.wood} 木材`);
+          if (pa.catFood) gains.push(`+${pa.catFood} 猫粮`);
           if (pa.items) gains.push(`+${pa.items} 道具`);
           bits.push(`领 ${pa.claimed} 个任务${gains.length ? `（${gains.join('、')}）` : ''}`);
         }
@@ -2851,6 +3026,11 @@ function generateSummary(results) {
       } else {
         summary += `  喵喵成就: ⚠️ ${pa.message || '未执行'}\n`;
       }
+    }
+    if (r.petSocial) {
+      const ps = r.petSocial;
+      if (ps.ok) summary += `  喵的手账: ${ps.claimedStories || ps.invited ? '✅ ' : 'ℹ️ '}${ps.message}\n`;
+      else summary += `  喵的手账: ⚠️ ${ps.message || '未执行'}\n`;
     }
     if (r.heat) {
       const h = r.heat;
@@ -2911,4 +3091,4 @@ if (require.main === module) {
   main().catch(e => { console.error('❌ 脚本执行失败:', e); process.exit(1); });
 }
 
-module.exports = { main, _internal: { CONFIG, createRequestInstance, createAppInstance, getAccountsFromEnv, extractQuizQuestions, normalizeH5Body, decryptH5Payload, postDailyComment, runGuildTask, runCoinTask, runHeatTask, runQuizTask, checkAppToken, buildBullshitEssay, makeDailyPostTitle, executePostTask, executePetTask, getPetStatus, feedCatFood, doWelfareSignIn, runFishPondTask, runFishRewardExchangeTask, runShopExchangeTask, runPetAchievementTask, runVoiceChatTask, voiceRoomSendGift } };
+module.exports = { main, _internal: { CONFIG, createRequestInstance, createAppInstance, getAccountsFromEnv, extractQuizQuestions, normalizeH5Body, decryptH5Payload, postDailyComment, runGuildTask, runCoinTask, runHeatTask, runQuizTask, checkAppToken, buildBullshitEssay, makeDailyPostTitle, executePostTask, executePetTask, getPetStatus, feedCatFood, doWelfareSignIn, runFishPondTask, runFishRewardExchangeTask, runShopExchangeTask, runPetAchievementTask, runPetSocialTask, runVoiceChatTask, voiceRoomSendGift } };
