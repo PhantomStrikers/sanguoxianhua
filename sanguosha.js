@@ -214,6 +214,7 @@ const CONFIG = {
     SCORE_CLAIM_PATH: '/act/v1/pet/achievement/claim',     // POST {configId}，解锁后手动领
     DAILY_REWARD_PATH: '/act/v1/pet/daily-reward/popup',   // GET ?gameId=2，惰性发放每日登录 +30 积分与食物道具
     DAILY_REWARD_NOTIFIED_PATH: '/act/v1/pet/daily-reward/notified', // POST ?gameId=2，标记当日奖励已告知
+    PAGE_VIEW_PATH: '/act/v1/pet/companion/page-view',     // POST 进入喵喵主页时 H5 layout 会调；每日首次「登录」+30 积分的触发点
     DAILY_CHAT_TASK_ID: 36,
     DAILY_CHAT_TARGET: 3,
     CHAT_PER_DAY: 4,                                        // 每天对话条数：4 条 × 25 天 = 月常 100 次
@@ -2205,14 +2206,18 @@ async function executePetTask(actInstance, account) {
 }
 
 // ========= 喵喵成就任务（日常/月常）领取 + 每日「对话」 =========
-// 每日登录「弹窗」：GET popup 只返回今日礼物清单和 shouldPopup，POST notified 只是标记已告知。
-// 实测它不会让 points/balance 立刻 +30——popup 后聊天仍提示「积分不够啦」；
-// 真正的「每日登录 +30」只在用户打开 APP 时入账。所以这里只走弹窗/告知流程，
-// 聊天前必须单独查 points/balance，余额不够就跳过，等后续运行再补。
+// 「每日首次登录 +30 积分」指的应是进入喵喵主页：H5 layout 挂载时会 POST companion/page-view。
+// 以前脚本没调过 page-view，所以每日登录 +30 一直没到账；popup 只负责当日奖励弹窗/告知，不直接发积分。
+// 这里先上报主页访问触发每日登录，再走弹窗/告知流程；聊天前仍会单独查 points/balance 兜底。
 async function collectPetDailyReward(account) {
   const out = { ok: false, granted: false, items: 0, message: '' };
   const h5 = createPetH5Instance(account);
   try {
+    try {
+      await requestWithRetry(h5, 'post', CONFIG.PET_ACHIEVEMENT.PAGE_VIEW_PATH);
+    } catch (err) {
+      log('warning', `喵喵每日登录：主页访问上报失败：${err.message}`, account.name);
+    }
     const res = await requestWithRetry(h5, 'get', CONFIG.PET_ACHIEVEMENT.DAILY_REWARD_PATH, {
       gameId: CONFIG.PET_ACHIEVEMENT.GAME_ID
     });
@@ -2327,7 +2332,7 @@ async function runPetAchievementTask(account) {
           log('warning', '喵喵对话：积分不足（0），本轮跳过，等积分到账后由后续运行补', account.name);
         } else {
           if (petPoints !== null) need = Math.min(need, petPoints);
-          log('info', `喵喵对话：今日 ${done}/${target}，本次补 ${need} 条...`, account.name);
+          log('info', `喵喵对话：今日 ${done}/${target}，积分 ${petPoints ?? '未知'}，本次补 ${need} 条...`, account.name);
           // 单条失败不直接放弃：失败后 1.5 秒重试，最多多试 2 次，仍失败就留给下一轮
           let attempts = 0;
           const maxAttempts = need + 2;
