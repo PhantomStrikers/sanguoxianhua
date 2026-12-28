@@ -34,6 +34,31 @@ async function main() {
   } catch (_) { /* ignore */ }
   console.log(`[debug] task=${task} tokenPayload=${payloadMeta}`);
 
+  if (task === 'allswagger') {
+    const services = ['auth', 'user', 'plugin', 'sgxh', 'postings', 'ten', 'ol', 'rec', 'card', 'fame', 'task', 'small'];
+    const re = new RegExp(filter, 'i');
+    const scan = async (label, url, hdrs) => {
+      try {
+        const r = await fetch(url, { headers: hdrs });
+        const tx = await r.text();
+        console.log(`[${label}] http=${r.status} bytes=${tx.length}`);
+        if (!r.ok) return;
+        const doc = JSON.parse(tx);
+        for (const [p, item] of Object.entries(doc.paths || {})) {
+          for (const [m, info] of Object.entries(item || {})) {
+            const blob = `${p} ${(info && info.summary) || ''} ${(info && info.description) || ''} ${((info && info.tags) || []).join(' ')}`;
+            if (re.test(blob)) console.log(`  [${label}] ${m.toUpperCase()} ${p} :: ${(info && info.summary) || ''} [${((info && info.tags) || []).join(',')}]`);
+          }
+        }
+      } catch (e) { console.log(`[${label}] ERR ${e.message}`); }
+    };
+    for (const svc of services) await scan(svc, `${BASE}/${svc}/v3/api-docs`, headers);
+    const h5 = { ...headers, 'App-System': 'h5', 'App-Code': '1', 'App-Version': '5.2.1' };
+    delete h5['AppVersion-Code']; delete h5['platform'];
+    await scan('act', 'https://api-forum-act.sanguosha.cn/act/v3/api-docs', h5);
+    return;
+  }
+
   if (task === 'swagger') {
     const res = await fetch(`${BASE}/user/v3/api-docs`, { headers });
     const text = await res.text();
