@@ -214,7 +214,7 @@ const CONFIG = {
     SCORE_CLAIM_PATH: '/act/v1/pet/achievement/claim',     // POST {configId}，解锁后手动领
     DAILY_REWARD_PATH: '/act/v1/pet/daily-reward/popup',   // GET ?gameId=2，惰性发放每日登录 +30 积分与食物道具
     DAILY_REWARD_NOTIFIED_PATH: '/act/v1/pet/daily-reward/notified', // POST ?gameId=2，标记当日奖励已告知
-    PAGE_VIEW_PATH: '/act/v1/pet/companion/page-view',     // POST 进入喵喵主页时 H5 layout 会调；每日首次「登录」+30 积分的触发点
+    COMPANION_PROFILE_PATH: '/act/v1/pet/companion/profile', // GET ?gameId=2，H5 加载宠物资料时调；实测首次调用发「每日登录」+30 积分
     DAILY_CHAT_TASK_ID: 36,
     DAILY_CHAT_TARGET: 3,
     CHAT_PER_DAY: 4,                                        // 每天对话条数：4 条 × 25 天 = 月常 100 次
@@ -2206,17 +2206,19 @@ async function executePetTask(actInstance, account) {
 }
 
 // ========= 喵喵成就任务（日常/月常）领取 + 每日「对话」 =========
-// 「每日首次登录 +30 积分」指的应是进入喵喵主页：H5 layout 挂载时会 POST companion/page-view。
-// 以前脚本没调过 page-view，所以每日登录 +30 一直没到账；popup 只负责当日奖励弹窗/告知，不直接发积分。
-// 这里先上报主页访问触发每日登录，再走弹窗/告知流程；聊天前仍会单独查 points/balance 兜底。
+// 「每日首次登录 +30 积分」的触发点是 GET companion/profile：H5 加载宠物资料时调用，实测首次调用余额 0→30。
+// 之前以为 page-view/popup 会发积分，实测都不发；popup 只负责当日奖励弹窗/告知。
+// 这里先拉 companion/profile 触发每日登录，再走弹窗/告知流程；聊天前仍会查 points/balance 兜底。
 async function collectPetDailyReward(account) {
   const out = { ok: false, granted: false, items: 0, message: '' };
   const h5 = createPetH5Instance(account);
   try {
     try {
-      await requestWithRetry(h5, 'post', CONFIG.PET_ACHIEVEMENT.PAGE_VIEW_PATH);
+      await requestWithRetry(h5, 'get', CONFIG.PET_ACHIEVEMENT.COMPANION_PROFILE_PATH, {
+        gameId: CONFIG.PET_ACHIEVEMENT.GAME_ID
+      });
     } catch (err) {
-      log('warning', `喵喵每日登录：主页访问上报失败：${err.message}`, account.name);
+      log('warning', `喵喵每日登录：拉取宠物资料失败：${err.message}`, account.name);
     }
     const res = await requestWithRetry(h5, 'get', CONFIG.PET_ACHIEVEMENT.DAILY_REWARD_PATH, {
       gameId: CONFIG.PET_ACHIEVEMENT.GAME_ID
